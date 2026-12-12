@@ -22,10 +22,11 @@ extern void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
  */
 static char audio_diag[4096];
 static size_t audio_diag_used;
-static uint32_t sink_calls, sink_frames, sink_status;
+static uint32_t sink_calls, sink_frames, sink_status, sink_cursor_moves, sink_peak;
 static void a51audio_log(const char *line)
 {
     loader_log_line(line);
+    if (strncmp(line, "a51audio:", 9) == 0) printf("%s", line);
     size_t n = strlen(line);
     if (n > sizeof(audio_diag) - 1 - audio_diag_used)
         n = sizeof(audio_diag) - 1 - audio_diag_used;
@@ -37,8 +38,8 @@ static int audio_diagnostic SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
     char output[4352];
-    snprintf(output, sizeof(output), "%s\nsink_calls=%u accepted_frames=%u last_dma_status=%08x\n",
-        audio_diag, sink_calls, sink_frames, sink_status);
+    snprintf(output, sizeof(output), "%s\nsink_calls=%u accepted_frames=%u last_dma_status=%08x cursor_moves=%u accepted_pcm_peak=%u\n",
+        audio_diag, sink_calls, sink_frames, sink_status, sink_cursor_moves, sink_peak);
     return SYSCTL_OUT(req, output, strlen(output) + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, hakios_a51audio, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -289,6 +290,21 @@ static int amp_read(uint8_t book, uint8_t page, uint8_t reg, uint8_t *val)
 #define A51_DMA_BUFFER_SIZE  (64 * 1024)
 #define A51_DMA_FRAMES       (A51_DMA_BUFFER_SIZE / HAKIOS_AUDIO_FRAME)
 
+/* The A51 media-speaker path is RDMA7 (or normal fallback RDMA0) -> SPUS OUTx -> SIFS1 -> UAIF2.
+ * The Android DT places RDMAx at ABOX + 0x1000 + x * 0x100, with a 0x100-byte register bank. */
+enum {
+    RDMA_REG_CTRL = 0x00, RDMA_REG_CTRL1 = 0x04,
+    RDMA_REG_BASE = 0x08, RDMA_REG_END = 0x0c,
+    RDMA_REG_PERIOD = 0x10, RDMA_REG_START = 0x14,
+    RDMA_REG_VOLUME = 0x18, RDMA_REG_VOL_CHANGE = 0x1c,
+    RDMA_REG_BANK_LIMIT = 0x20, RDMA_REG_STATUS = 0x30
+};
+static inline uint32_t a51_rdma_off(uint32_t id, uint32_t reg)
+{
+    return 0x1000u + id * 0x100u + reg;
+}
+static uint32_t active_rdma_id = 7;
+
 static int16_t *dma_virt_buffer = NULL;
 static vm_offset_t abox_base = 0;
 static volatile uint32_t dma_write_frame_offset = 0;
@@ -296,26 +312,59 @@ static bool audio_sink_active = false;
 
 /* BUF_OFFSET is the DMA period size, not a software producer pointer.
  * Read STATUS to keep writes ahead of the hardware consumer. Generic audio
- * serializes this sink. RDMA0 alone feeds SPUS OUT0 -> SIFS1 -> UAIF2.
+ * serializes this sink.
  */
 #define A51_DMA_PERIOD 4096u
 static bool dma_writer_started;
 static uint32_t dma_last_read;
+
+/* Samsung abox_rdma_pointer(): period offset in units of 16 bytes, plus bytes in the period. */
+static uint32_t a51_dma_read_frame(uint32_t status)
+{
+    uint32_t offset = ((status >> 16) & 0x1fffu) << 4;
+    uint32_t count = status & 0x1fffu;
+
+    if (!(status & (1u << 31)) || offset >= A51_DMA_BUFFER_SIZE ||
+        offset % A51_DMA_PERIOD != 0 || count >= A51_DMA_PERIOD) {
+        return A51_DMA_FRAMES;
+    }
+    return (offset + count) / HAKIOS_AUDIO_FRAME;
+}
+
+static void a51_dcache_clean(const volatile void *addr, size_t len)
+{
+    uintptr_t p = (uintptr_t)addr & ~63UL;
+    uintptr_t end = ((uintptr_t)addr + len + 63UL) & ~63UL;
+    for (; p < end; p += 64) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static uint32_t a51_audio_sink(const int16_t *frames, uint32_t count)
 {
     sink_calls++;
     if (!audio_sink_active || !dma_virt_buffer || !abox_base) return 0;
     if (!count) return 0;
-    uint32_t status = audio_rd(abox_base + 0x1030);
+    uint32_t status = audio_rd(abox_base + a51_rdma_off(active_rdma_id, RDMA_REG_STATUS));
     sink_status = status;
-    if (!(status & (1u << 31))) return 0;
-    uint32_t read_frame = (((status >> 16) & 0x1fffu) << 4) / HAKIOS_AUDIO_FRAME;
+    uint32_t read_frame = a51_dma_read_frame(status);
     if (read_frame >= A51_DMA_FRAMES) return 0;
     volatile uint32_t *words = (volatile uint32_t *)dma_virt_buffer;
     /* Clear consumed samples so idle playback does not loop old sound. */
     if (dma_writer_started) {
-        for (uint32_t f = dma_last_read; f != read_frame; f = (f + 1) % A51_DMA_FRAMES)
-            words[f] = 0;
+        if (read_frame != dma_last_read) sink_cursor_moves++;
+        if (read_frame >= dma_last_read) {
+            for (uint32_t f = dma_last_read; f < read_frame; f++) words[f] = 0;
+            if (read_frame > dma_last_read) {
+                a51_dcache_clean(&words[dma_last_read], (read_frame - dma_last_read) * sizeof(uint32_t));
+            }
+        } else {
+            for (uint32_t f = dma_last_read; f < A51_DMA_FRAMES; f++) words[f] = 0;
+            for (uint32_t f = 0; f < read_frame; f++) words[f] = 0;
+            a51_dcache_clean(&words[dma_last_read], (A51_DMA_FRAMES - dma_last_read) * sizeof(uint32_t));
+            if (read_frame > 0) a51_dcache_clean(&words[0], read_frame * sizeof(uint32_t));
+        }
     }
     dma_last_read = read_frame;
     uint32_t cur = dma_write_frame_offset;
@@ -329,10 +378,22 @@ static uint32_t a51_audio_sink(const int16_t *frames, uint32_t count)
     uint32_t free_frames = ahead >= A51_DMA_FRAMES - period_frames ? 0 : A51_DMA_FRAMES - ahead - period_frames;
     if (count > free_frames) count = free_frames;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t sample = ((uint32_t)(uint16_t)frames[2*i + 1] << 16) | (uint16_t)frames[2*i];
-        words[(cur + i) % A51_DMA_FRAMES] = sample;
+        /* TAS2562 takes the left slot. Include material panned to the right. */
+        int32_t mono = ((int32_t)frames[2 * i] + frames[2 * i + 1]) / 2;
+        uint32_t magnitude = mono < 0 ? (uint32_t)-mono : (uint32_t)mono;
+        if (magnitude > sink_peak) sink_peak = magnitude;
+        uint32_t slot = (uint16_t)mono;
+        words[(cur + i) % A51_DMA_FRAMES] = (slot << 16) | slot;
     }
-    __asm__ volatile("dsb sy" ::: "memory");
+    if (count > 0) {
+        if (cur + count <= A51_DMA_FRAMES) {
+            a51_dcache_clean(&words[cur], count * sizeof(uint32_t));
+        } else {
+            uint32_t first = A51_DMA_FRAMES - cur;
+            a51_dcache_clean(&words[cur], first * sizeof(uint32_t));
+            a51_dcache_clean(&words[0], (count - first) * sizeof(uint32_t));
+        }
+    }
     dma_write_frame_offset = (cur + count) % A51_DMA_FRAMES;
     sink_frames += count;
     return count;
@@ -371,21 +432,126 @@ static uint32_t a51_qch_value(uint32_t old)
 {
     return (old & ~7u) | 6u; /* manual clock request + PM ignore, QCH disabled */
 }
-static int clock_wait(vm_offset_t reg, uint32_t mask, uint32_t expected)
+static int clock_wait(vm_offset_t cmu, uint32_t offset, uint32_t mask, uint32_t expected)
 {
+    uint32_t value = 0;
     for (unsigned i = 0; i < 10000; i++) {
-        if ((audio_rd(reg) & mask) == expected) return 0;
+        value = audio_rd(cmu + offset);
+        if ((value & mask) == expected) return 0;
         delay(10);
     }
-    a51audio_log("a51audio: clock transition timed out; sink unavailable\n");
+    char line[128];
+    snprintf(line, sizeof(line), "a51audio: CMU %04x timed out, read %08x (mask %08x, expected %08x)\n",
+        offset, value, mask, expected);
+    a51audio_log(line);
     return -1;
 }
+
+/* Both ends of the dedicated DISPAUD -> CORE ABOX AXI link must be clocked for
+ * DRAM fetches. These are LHM_AXI_D_ABOX's gate and Q-channel in CMU_CORE.
+ * UAIF clocks alone can drive a perfectly valid I2S clock with no PCM data. */
+static int a51_enable_dram_link(void)
+{
+    vm_offset_t core = ml_io_map(0x120f0000UL, 0x4000);
+    if (!core) return -1;
+    uint32_t gate = audio_rd(core + 0x208c), qch = audio_rd(core + 0x3124);
+    audio_wr(core + 0x208c, a51_gate_value(gate));
+    audio_wr(core + 0x3124, a51_qch_value(qch));
+    uint32_t gate_after = audio_rd(core + 0x208c), qch_after = audio_rd(core + 0x3124);
+    char line[136];
+    snprintf(line, sizeof(line), "a51audio: CORE LHM_AXI_D_ABOX gate %08x -> %08x, qch %08x -> %08x\n",
+        gate, gate_after, qch, qch_after);
+    a51audio_log(line);
+    return (gate_after & ((1u << 28) | (3u << 20))) == (3u << 20) &&
+        (qch_after & 7u) == 6u ? 0 : -1;
+}
+
+/* Keep the amplifier off until the speaker's DMA has consumed a full period. */
+static bool a51_start_playback_route(uint32_t id, uint32_t rdma, uint32_t uaif)
+{
+    uint32_t ctrl_off = a51_rdma_off(id, RDMA_REG_CTRL);
+    uint32_t base_off = a51_rdma_off(id, RDMA_REG_BASE);
+    uint32_t end_off = a51_rdma_off(id, RDMA_REG_END);
+    uint32_t period_off = a51_rdma_off(id, RDMA_REG_PERIOD);
+    uint32_t start_off = a51_rdma_off(id, RDMA_REG_START);
+    uint32_t vol_off = a51_rdma_off(id, RDMA_REG_VOLUME);
+    uint32_t vol_chg_off = a51_rdma_off(id, RDMA_REG_VOL_CHANGE);
+    uint32_t limit_off = a51_rdma_off(id, RDMA_REG_BANK_LIMIT);
+    uint32_t status_off = a51_rdma_off(id, RDMA_REG_STATUS);
+    uint32_t sbank_off = 0x0220u + id * 4u;
+    uint32_t sbank_val = (0x40u << 20); /* 64 SPUS SRAM units, start offset 0 */
+
+    audio_wr(abox_base + 0x0520, uaif);
+    audio_wr(abox_base + ctrl_off, rdma);
+    for (unsigned i = 0; audio_rd(abox_base + status_off) & (1u << 31); i++) {
+        if (i == 200) {
+            a51audio_log("a51audio: RDMA did not stop before route setup\n");
+            return false;
+        }
+        delay(100);
+    }
+    /* Route UAIF2 to SIFS1, steer unused SPUS chains to SIFS2 (4) so idle RDMAs
+     * never stall SIFS1, and configure SIFS1 source + 16-bit 2ch MIXP format (9). */
+    uint32_t route = (audio_rd(abox_base + 0x0040) & ~(15u << 8)) | (2u << 8);
+    uint32_t spus0 = 0x44444444u & ~(15u << (id * 4u));
+    uint32_t spus1 = (audio_rd(abox_base + 0x0204) & ~((7u << 16) | 31u)) | ((id & 7u) << 16) | 9u;
+    audio_wr(abox_base + 0x0040, route);
+    audio_wr(abox_base + 0x0200, spus0);
+    audio_wr(abox_base + 0x0204, spus1);
+    audio_wr(abox_base + sbank_off, sbank_val);
+    /* Samsung's abox_flush_sifs1() flushes only a disconnected input.
+     * The connected RDMA path must keep its samples. */
+    audio_wr(abox_base + base_off, (uint32_t)A51_DMA_BASE_PA);
+    audio_wr(abox_base + end_off, (uint32_t)(A51_DMA_BASE_PA + A51_DMA_BUFFER_SIZE));
+    audio_wr(abox_base + period_off, A51_DMA_PERIOD);
+    audio_wr(abox_base + start_off, (uint32_t)A51_DMA_BASE_PA);
+    audio_wr(abox_base + vol_off, 0x00800000u);
+    audio_wr(abox_base + vol_chg_off, 1u);
+    /* SBANK_LIMIT uses bits [13:7] in 128-byte units (8 << 7 = 0x400 = 1024B). */
+    audio_wr(abox_base + limit_off, 0x400u);
+    if (audio_rd(abox_base + base_off) != A51_DMA_BASE_PA ||
+        audio_rd(abox_base + end_off) != A51_DMA_BASE_PA + A51_DMA_BUFFER_SIZE ||
+        audio_rd(abox_base + period_off) != A51_DMA_PERIOD ||
+        audio_rd(abox_base + start_off) != A51_DMA_BASE_PA ||
+        audio_rd(abox_base + limit_off) != 0x400u ||
+        audio_rd(abox_base + sbank_off) != sbank_val ||
+        ((audio_rd(abox_base + 0x0040) ^ route) & (15u << 8)) ||
+        audio_rd(abox_base + 0x0200) != spus0 ||
+        ((audio_rd(abox_base + 0x0204) ^ spus1) & ((7u << 16) | 31u))) {
+        a51audio_log("a51audio: RDMA ring or speaker route readback failed\n");
+        return false;
+    }
+    audio_wr(abox_base + ctrl_off, rdma | 1u);
+    audio_wr(abox_base + 0x0520, uaif | 1u);
+
+    uint32_t target_frames = (A51_DMA_PERIOD / HAKIOS_AUDIO_FRAME) + 256u;
+    uint32_t start = A51_DMA_FRAMES, frames = 0;
+    for (unsigned i = 0; i < 240; i++) { /* 60 ms, nearly three 48 kHz periods */
+        delay(250);
+        sink_status = audio_rd(abox_base + status_off);
+        uint32_t pos = a51_dma_read_frame(sink_status);
+        if (pos >= A51_DMA_FRAMES) continue;
+        if (start == A51_DMA_FRAMES) start = pos;
+        frames = (pos + A51_DMA_FRAMES - start) % A51_DMA_FRAMES;
+        if (frames >= target_frames) break;
+    }
+    char line[224];
+    snprintf(line, sizeof(line), "a51audio: RDMA%u SIFS1 UAIF2 route=%08x spus0=%08x spus1=%08x sbank=%08x limit=%08x rdma=%08x status=%08x advanced_frames=%u uaif_error=%08x\n",
+        id, audio_rd(abox_base + 0x0040), audio_rd(abox_base + 0x0200),
+        audio_rd(abox_base + 0x0204), audio_rd(abox_base + sbank_off),
+        audio_rd(abox_base + limit_off), audio_rd(abox_base + ctrl_off), sink_status, frames,
+        audio_rd(abox_base + 0x052c));
+    a51audio_log(line);
+    return frames >= target_frames;
+}
+
 static int a51_audio_hardware_init(vm_offset_t cmu)
 {
-    static const uint16_t gates[] = {0x206c, 0x2040, 0x2008, 0x2018,
-        0x2020, 0x202c, 0x203c, 0x2078, 0x207c, 0x2080, 0x20a4, 0x20b0};
+    static const uint16_t gates[] = {0x206c, 0x2040, 0x2008, 0x2018, 0x201c,
+        0x2020, 0x202c, 0x2030, 0x203c, 0x2048, 0x204c, 0x2078, 0x207c,
+        0x2080, 0x2084, 0x2088, 0x2094, 0x2098, 0x209c, 0x20a4, 0x20b0, 0x20b8};
     static const uint16_t qchs[] = {0x3020, 0x3014, 0x304c, 0x3040, 0x3060};
-    char line[180];
+    char line[224];
     for (unsigned i = 0; i < sizeof(gates)/sizeof(gates[0]); i++) {
         uint32_t before = audio_rd(cmu + gates[i]), desired = a51_gate_value(before);
         audio_wr(cmu + gates[i], desired);
@@ -414,17 +580,24 @@ static int a51_audio_hardware_init(vm_offset_t cmu)
     uint32_t con = audio_rd(cmu + 0x160);
     uint32_t mps = (45u << 16) | (1u << 8);
     uint32_t mpsmask = (1023u << 16) | (63u << 8) | 7u;
-    if ((con & mpsmask) != mps || (audio_rd(cmu + 0x16c) & 65535u) != 24319u || !(con & (1u << 31))) {
-        audio_wr(cmu + 0x160, con & ~(1u << 4));
-        if (clock_wait(cmu + 0x160, 1u << 7, 0)) return -1;
+    const uint32_t pll_enable = 1u << 31, pll_locked = 1u << 29;
+    const uint32_t pll_select = 1u << 4, pll_mux_busy = 1u << 7;
+    if ((con & mpsmask) != mps || (audio_rd(cmu + 0x16c) & 65535u) != 24319u ||
+        (con & (pll_enable | pll_locked)) != (pll_enable | pll_locked)) {
+        /* Switch to the oscillator and stop PLL_AUD before changing its rate. */
+        audio_wr(cmu + 0x160, con & ~pll_select);
+        if (clock_wait(cmu, 0x160, pll_mux_busy, 0)) return -1;
+        audio_wr(cmu + 0x160, audio_rd(cmu + 0x160) & ~pll_enable);
+        if (clock_wait(cmu, 0x160, pll_locked, 0)) return -1;
         audio_wr(cmu + 0x16c, (audio_rd(cmu + 0x16c) & ~65535u) | 24319u);
-        audio_wr(cmu + 0x160, (con & ~(mpsmask | (1u << 4))) | mps | (1u << 31));
+        con = audio_rd(cmu + 0x160);
+        audio_wr(cmu + 0x160, (con & ~mpsmask) | mps | pll_enable);
     }
-    if (clock_wait(cmu + 0x160, 1u << 29, 1u << 29)) return -1;
-    audio_wr(cmu + 0x160, audio_rd(cmu + 0x160) | (1u << 4));
-    if (clock_wait(cmu + 0x160, 1u << 7, 0)) return -1;
+    if (clock_wait(cmu, 0x160, pll_locked, pll_locked)) return -1;
+    audio_wr(cmu + 0x160, audio_rd(cmu + 0x160) | pll_select);
+    if (clock_wait(cmu, 0x160, pll_mux_busy, 0)) return -1;
     audio_wr(cmu + 0x1800, (audio_rd(cmu + 0x1800) & ~((1u << 28) | 511u)) | 47u);
-    if (clock_wait(cmu + 0x1800, 1u << 16, 0)) return -1;
+    if (clock_wait(cmu, 0x1800, 1u << 16, 0)) return -1;
     uint32_t bclk = 0;
     uint32_t div = a51_bclk_div(audio_rd(cmu + 0x160), audio_rd(cmu + 0x16c), audio_rd(cmu + 0x1800), &bclk);
     snprintf(line, sizeof(line), "PLL=%08x K=%08x AUDIF=%08x BCLK estimate=%u divider=%u\n",
@@ -432,66 +605,72 @@ static int a51_audio_hardware_init(vm_offset_t cmu)
     a51audio_log(line);
     if (!div) return -1;
     audio_wr(cmu + 0x182c, (audio_rd(cmu + 0x182c) & ~((1u << 28)|511u)) | (div - 1));
-    if (clock_wait(cmu + 0x182c, 1u << 16, 0)) return -1;
+    if (clock_wait(cmu, 0x182c, 1u << 16, 0)) return -1;
     audio_wr(cmu + 0x1018, audio_rd(cmu + 0x1018) & ~((1u << 28)|1u));
-    if (clock_wait(cmu + 0x1018, 1u << 16, 0)) return -1;
+    if (clock_wait(cmu, 0x1018, 1u << 16, 0)) return -1;
+    if (a51_enable_dram_link() != 0) return -1;
     vm_offset_t sysmmu = ml_io_map(0x14920000UL, 0x1000);
     if (!sysmmu) return -1;
     audio_wr(sysmmu, 0u);
-    if (audio_rd(sysmmu) != 0) return -1;
+    if (audio_rd(sysmmu) != 0) {
+        snprintf(line, sizeof(line), "a51audio: SysMMU bypass failed, control=%08x\n", audio_rd(sysmmu));
+        a51audio_log(line);
+        return -1;
+    }
 
     /* 5. ABOX system registers & UAIF2 interface */
     abox_base = ml_io_map(0x14a50000UL, 0x10000);
     if (abox_base) {
-        /* Power on ABOX system */
+        /* Power on ABOX system and keep dynamic clocks / Q-channels awake for SPUS/RDMA/UAIF2. */
         audio_wr(abox_base + 0x0010, 1u);
+        audio_wr(abox_base + 0x0030, 0x7fffffffu); /* ABOX_DYN_CLOCK_OFF */
+        audio_wr(abox_base + 0x0038, 0x7fffffffu); /* ABOX_QCHANNEL_DISABLE */
+        audio_wr(abox_base + 0x0050, 0x000004e1u); /* ABOX_TICK_DIV_RATIO */
 
-        /* Route SIFS1 to UAIF2 SPK (bits [11:8] = 2) */
-        uint32_t route = audio_rd(abox_base + 0x0040);
-        route &= ~(0xfu << 8);
-        route |= (2u << 8);
-        audio_wr(abox_base + 0x0040, route);
+        /* Samsung clears the timer for the SIFS connected to a serial
+         * output. SIFS1 uses bits [31:16], SIFS0 uses [15:0]. */
+        audio_wr(abox_base + 0x0280, audio_rd(abox_base + 0x0280) & 0xffffu);
 
-        /* SPUS_CTRL0 (0x0200): Chain 0 (RDMA0->SIFS1, ASRC Off) & Chain 7 (RDMA7->SIFS1, ASRC Off) */
-        audio_wr(abox_base + 0x0200, 0u);
-
-        /* SPUS_CTRL1 (0x0204): SIFS_OUT1_SEL selects SPUS OUT0 (bits 18:16 = 0), MIXP format 16-bit 2ch (bits 4:0 = 9) */
-        audio_wr(abox_base + 0x0204, (0u << 16) | 9u);
-
-        /* UAIF2 CTRL1: 16-bit 2ch I2S, BCLK polarity 1, slot_max=1, sbit_max=15 -> 0x0984F000 */
+        /* UAIF2 CTRL1: 16-bit 2ch I2S, BCLK polarity 1 (NB_NF), slot_max=1, sbit_max=15 -> 0x0984F000 */
         audio_wr(abox_base + 0x0524, 0x0984F000);
 
-        /* UAIF2 CTRL0: Set FIFO diff = 4 samples, ABOX Master Mode (bit 2), leave SPK_ENABLE (bit 0) OFF until DMA is primed */
-        audio_wr(abox_base + 0x0520, (4u << 24) | (1u << 2));
+        /* ABOX is I2S master; enable DATA_MODE (bit 4) and stop spk (bit 0) until route verification. */
+        uint32_t uaif = (audio_rd(abox_base + 0x0520) & ~((15u << 24) | 31u)) | (4u << 24) | (1u << 4) | (1u << 2);
+        audio_wr(abox_base + 0x0520, uaif);
 
-        /* Stop before changing DMA geometry; no continuous boot tone. */
-        audio_wr(abox_base + 0x1000, 0u);
-        audio_wr(abox_base + 0x1700, 0u);
         dma_virt_buffer = (int16_t *)ml_io_map(A51_DMA_BASE_PA, A51_DMA_BUFFER_SIZE);
         if (!dma_virt_buffer) return -1;
         volatile uint32_t *words = (volatile uint32_t *)dma_virt_buffer;
         for (uint32_t f = 0; f < A51_DMA_FRAMES; f++) words[f] = 0;
+        a51_dcache_clean(words, A51_DMA_BUFFER_SIZE);
         dma_write_frame_offset = 0;
         dma_writer_started = false;
-        audio_wr(abox_base + 0x1008, (uint32_t)A51_DMA_BASE_PA);
-        audio_wr(abox_base + 0x100c, (uint32_t)(A51_DMA_BASE_PA + A51_DMA_BUFFER_SIZE));
-        audio_wr(abox_base + 0x1010, A51_DMA_PERIOD);
-        audio_wr(abox_base + 0x1014, (uint32_t)A51_DMA_BASE_PA);
-        audio_wr(abox_base + 0x1018, 0x007fffffu); /* half of the 24-bit maximum */
-        audio_wr(abox_base + 0x101c, 1u);
-        audio_wr(abox_base + 0x1000, 1u);
-        a51audio_log("a51audio: RDMA0 physical ring enabled, 4096-byte period; RDMA7 stopped\n");
 
-        /* Now that RDMA is streaming samples into SIFS1 FIFO, enable UAIF2 SPK transmitter */
-        audio_wr(abox_base + 0x0520, (1u << 0) | (4u << 24) | (1u << 2));
-        delay(20000); /* 20ms settling time for BCLK and WS */
-
-        char log[160];
-        snprintf(log, sizeof(log), "a51audio: ABOX UAIF2 active: CTRL0=0x%08x, CTRL1=0x%08x, STATUS=0x%08x, RDMA0_STATUS=0x%08x\n",
-                 audio_rd(abox_base + 0x0520), audio_rd(abox_base + 0x0524),
-                 audio_rd(abox_base + 0x052c), audio_rd(abox_base + 0x1030));
-        a51audio_log(log);
-        return 0;
+        static const uint32_t rdma_candidates[] = {7u, 0u};
+        for (unsigned c = 0; c < sizeof(rdma_candidates)/sizeof(rdma_candidates[0]); c++) {
+            uint32_t id = rdma_candidates[c];
+            uint32_t rdma_before = audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_CTRL));
+            uint32_t burst = (rdma_before & (15u << 19)) ? (rdma_before & (15u << 19)) : (8u << 19);
+            /* FORMAT=9 (16-bit stereo), BUF_UPDATE=1 (bit 5), BUF_TYPE=0 (bit 4, circular ring). */
+            uint32_t rdma_ctrl = (rdma_before & ~((15u << 19) | 0x1fffu)) | burst | 0x0920u;
+            if (a51_start_playback_route(id, rdma_ctrl, uaif)) {
+                active_rdma_id = id;
+                return 0;
+            }
+            snprintf(line, sizeof(line), "a51audio: RDMA%u setup failed: power=%08x ctrl0=%08x ctrl1=%08x bank_limit=%08x sbank=%08x base=%08x end=%08x period=%08x str_point=%08x\n",
+                id, audio_rd(abox_base + 0x0014),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_CTRL)),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_CTRL1)),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_BANK_LIMIT)),
+                audio_rd(abox_base + 0x0220u + id * 4u),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_BASE)),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_END)),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_PERIOD)),
+                audio_rd(abox_base + a51_rdma_off(id, RDMA_REG_START)));
+            a51audio_log(line);
+            audio_wr(abox_base + 0x0520, uaif);
+            audio_wr(abox_base + a51_rdma_off(id, RDMA_REG_CTRL), rdma_ctrl);
+        }
     }
     return -1;
 }
@@ -501,6 +680,7 @@ static int a51_audio_hardware_init(vm_offset_t cmu)
  * ========================================================================= */
 static int tas2562_bringup(void)
 {
+    const uint8_t power_mode_mask = 0x03, clock_fault = 0x04;
     char log[256];
     amp_gpio = ml_io_map(0x11c20000UL, 0x1000);
     if (!amp_gpio) {
@@ -572,7 +752,7 @@ static int tas2562_bringup(void)
     /* Book 0, Page 0 */
     if (amp_write(0, 0, 0x04, 0xCF) != 0) return -1; /* MISCCONFIG0: auto retry all faults */
     if (amp_write(0, 0, 0x0A, 0x03) != 0) return -1; /* TDMConfigurationReg4: Exynos slot mode */
-    if (amp_write(0, 0, 0x38, 0x08) != 0) return -1; /* CLOCKCONFIGURATION: 32fs, 16-bit stereo */
+    if (amp_write(0, 0, 0x38, 0x0C) != 0) return -1; /* CLOCKCONFIGURATION: matches live LineageOS */
     if (amp_write(0, 0, 0x35, 0x78) != 0) return -1; /* BOOSTSLOPE */
     if (amp_write(0, 0, 0x3B, 0x38) != 0) return -1; /* VBATFILTER */
     if (amp_write(0, 0, 0x3C, 0x3C) != 0) return -1; /* CLASSHRELEASETIMER */
@@ -587,44 +767,48 @@ static int tas2562_bringup(void)
     if (amp_write(0, 0xFD, 0x0D, 0x0D) != 0) return -1; /* Confirm test page config */
 
     /* Book 0, Page 0: Audio format, Volume, Power */
-    if (amp_write(0, 0, 0x06, 0x08) != 0) return -1; /* 48 kHz sample rate auto-detect */
-    if (amp_write(0, 0, 0x07, 0x03) != 0) return -1; /* I2S falling edge, 1-bit offset */
-    if (amp_write(0, 0, 0x08, 0x10) != 0) return -1; /* TAS2562_TDMCONFIGURATIONREG2_RXSCFG54_MONO_LEFT (Slot 0 Mono) */
-    if (amp_write(0, 0, 0x09, 0x00) != 0) return -1; /* Slot 0 = Left */
+    if (amp_write(0, 0, 0x06, 0x09) != 0) return -1; /* 48 kHz sample rate (matches live LineageOS) */
+    if (amp_write(0, 0, 0x07, 0x02) != 0) return -1; /* I2S rising edge (matches ABOX NB_NF 0x0984F000), 1-bit offset */
+    if (amp_write(0, 0, 0x08, 0x20) != 0) return -1; /* TDMConfigurationReg2 (matches live LineageOS) */
+    if (amp_write(0, 0, 0x09, 0x10) != 0) return -1; /* TDMConfigurationReg3 (matches live LineageOS) */
     if (amp_write(0, 0, 0x0B, 0x42) != 0) return -1; /* IV slot config */
     if (amp_write(0, 0, 0x0C, 0x40) != 0) return -1;
-    if (amp_write(0, 0, 0x31, 0x00) != 0) return -1; /* TAS2562_DIGITALINPUTPINPULLDOWN: disable weak pull-downs */
+    if (amp_write(0, 0, 0x31, 0x40) != 0) return -1; /* DIGITALINPUTPINPULLDOWN (matches live LineageOS) */
     if (amp_write(0, 0, 0x3E, 0x00) != 0) return -1; /* TAS2562_ICN_SW_REG: disable ICN squelch muting */
-    if (amp_write(0, 0, 0x03, 0x1E) != 0) return -1; /* Playback Volume/Level (+17.5 dB full output level) */
+    if (amp_write(0, 0, 0x03, 0x20) != 0) return -1; /* Playback Volume/Level (+18 dB, matches live LineageOS) */
 
     /* 6. Clear latched interrupts while clocks are running and transition to ACTIVE */
     uint8_t pwr = 0xFF, irq = 0xFF;
     for (int retry = 0; retry < 15; retry++) {
-        if (amp_write(0, 0, 0x30, 0x04) != 0) return -1; /* TAS2562_INTERRUPTCONFIGURATION: LTCHINTCLEAR */
+        if (amp_write(0, 0, 0x30, 0x1D) != 0) return -1; /* INTERRUPTCONFIGURATION: preserve 0x19 + LTCHINTCLEAR */
         if (amp_read(0, 0, 0x24, &irq) != 0) return -1;   /* TAS2562_LATCHEDINTERRUPTREG0: read and clear */
         if (amp_write(0, 0, 0x02, 0x00) != 0) return -1; /* TAS2562_POWERCONTROL: ACTIVE */
         delay(6000);                 /* 6ms settling */
         if (amp_read(0, 0, 0x02, &pwr) != 0) return -1;
         if (amp_read(0, 0, 0x24, &irq) != 0) return -1;
-        if (pwr == 0x00 && (irq & 0x04) == 0) {
+        if ((pwr & power_mode_mask) == 0 && (irq & clock_fault) == 0) {
             break;
         }
     }
     snprintf(log, sizeof(log), "a51audio: TAS2562 power_mode=0x%02x, latched_irq=0x%02x\n", pwr, irq);
     a51audio_log(log);
 
-    /* 7. Diagnostic Status Readbacks: INTSTATUS, Live Clock Faults, and Battery ADC */
-    uint8_t intstatus = 0, liveirq = 0, vbat_msb = 0, vbat_lsb = 0;
-    if (amp_read(0, 0, 0x78, &intstatus) != 0) return -1;
+    /* Check the mode bits and clock fault before reading optional telemetry. */
+    uint8_t liveirq = 0;
     if (amp_read(0, 0, 0x1F, &liveirq) != 0) return -1;
-    if (amp_read(0, 0, 0x2A, &vbat_msb) != 0) return -1;
-    if (amp_read(0, 0, 0x2B, &vbat_lsb) != 0) return -1;
-    uint32_t vbat_mv = (((uint32_t)vbat_msb << 4) | (vbat_lsb >> 4)) * 61 / 10;
-    snprintf(log, sizeof(log), "a51audio: TAS2562 state: INTSTATUS=0x%02x (ClassD=%d, DAC=%d), LIVE_IRQ=0x%02x, VBAT=%u mV\n",
-             intstatus, !!(intstatus & 0x04), !!(intstatus & 0x08), liveirq, vbat_mv);
+    snprintf(log, sizeof(log), "a51audio: TAS2562 live IRQ=0x%02x\n", liveirq);
     a51audio_log(log);
+    if ((pwr & power_mode_mask) != 0 || ((irq | liveirq) & clock_fault) != 0) return -1;
 
-    return (pwr == 0x00 && (irq & 0x04) == 0 && (liveirq & 0x04) == 0) ? 0 : -1;
+    uint8_t intstatus = 0, vbat_msb = 0, vbat_lsb = 0;
+    if (amp_read(0, 0, 0x78, &intstatus) == 0 &&
+        amp_read(0, 0, 0x2A, &vbat_msb) == 0 && amp_read(0, 0, 0x2B, &vbat_lsb) == 0) {
+        uint32_t vbat_mv = (((uint32_t)vbat_msb << 4) | (vbat_lsb >> 4)) * 61 / 10;
+        snprintf(log, sizeof(log), "a51audio: TAS2562 instrumentation: INTSTATUS=0x%02x (ClassD=%d, DAC=%d), VBAT=%u mV\n",
+            intstatus, !!(intstatus & 0x04), !!(intstatus & 0x08), vbat_mv);
+        a51audio_log(log);
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -660,6 +844,13 @@ static void a51audio_init(void)
     }
 
     /* 3. Configure Exynos hardware pinmux, clocks, ABOX routing & DMA FIRST */
+    /* Samsung abox_pad_retention(false), Exynos9610 PMU layout. The
+     * DISPAUD power status alone does not release the I2S pins. */
+    uint32_t pad = audio_rd(pmu + 0x3048);
+    audio_wr(pmu + 0x3048, pad | (1u << 28));
+    char pad_line[100];
+    snprintf(pad_line, sizeof(pad_line), "a51audio: ABOX pad release %08x -> %08x\n", pad, audio_rd(pmu + 0x3048));
+    a51audio_log(pad_line);
     if (a51_audio_hardware_init(cmu) != 0) {
         a51audio_log("a51audio: hardware setup failed; sink unavailable\n");
         return;
@@ -669,16 +860,19 @@ static void a51audio_init(void)
     int amp_status = tas2562_bringup();
 
     if (amp_status != 0) {
-        (void)amp_write(0, 0, 0x02, 0x02); /* shutdown */
-        audio_wr(abox_base + 0x1000, 0u);
+        if (amp_gpio != 0) {
+            (void)amp_write(0, 0, 0x02, 0x02); /* shutdown */
+        }
+        audio_wr(abox_base + a51_rdma_off(active_rdma_id, RDMA_REG_CTRL),
+            audio_rd(abox_base + a51_rdma_off(active_rdma_id, RDMA_REG_CTRL)) & ~1u);
         audio_wr(abox_base + 0x0520, audio_rd(abox_base + 0x0520) & ~1u);
         a51audio_log("a51audio: amp configuration failed; sink unavailable\n");
         return;
     }
 
     /* 5. Register with Darwin / CoreAudio as primary output sink */
-    hakios_audio_set_sink("Galaxy A51 Speaker (TAS2562 / ABOX)", a51_audio_sink);
     audio_sink_active = true;
+    hakios_audio_set_sink("Galaxy A51 Speaker (TAS2562 / ABOX)", a51_audio_sink);
 
     char msg[128];
     snprintf(msg, sizeof(msg), "a51audio: registered speaker sink with CoreAudio (amp_status=%d)\n", amp_status);
