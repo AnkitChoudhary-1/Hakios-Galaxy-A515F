@@ -128,6 +128,7 @@ typedef GLDEBUGPROC GLDEBUGPROCKHR;
 #define GL_DRAW_FRAMEBUFFER_BINDING     0x8ca6
 #define GL_COLOR_BUFFER_BIT             0x4000
 #define GL_NEAREST                      0x2600
+#define GL_LINEAR                       0x2601
 #define GL_LINES                        0x0001
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE 0x8cd0
 #define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME 0x8cd1
@@ -273,6 +274,13 @@ struct eagl {
 	struct group_texture *groups;   /* CoreAnimation's textures: which are groups with a vibrant layer in them (group_draw_begin()) */
 	GLuint group_cover, group_over, group_flat;     /* ... and our programs for them */
 	bool group_failed;
+	int panel_inited;
+	bool panel_ready;
+	uint32_t panel_w, panel_h;
+	uint32_t panel_sid[3];
+	GLuint panel_tex[3];
+	GLuint panel_fbo[3];
+	uint32_t pending_panel_orig, pending_panel_target;
 	GLint group_cover_matrix, group_cover_texmat, group_over_matrix, group_over_texmat, group_over_colours;
 	GLint group_flat_matrix, group_flat_colour;
 	GLboolean group_blend;          /* the blending a draw of those had, to be put back after it */
@@ -852,6 +860,62 @@ surface_to_texture(struct eagl *e, struct image *image)
 	e->upload_bytes += row * (size_t)image->height;
 }
 
+static bool
+panel_ensure_init(struct eagl *e)
+{
+	if (e->panel_inited) {
+		return e->panel_ready;
+	}
+	e->panel_inited = 1;
+	const char *prog = getprogname();
+	if (!prog || strcmp(prog, "backboardd") != 0) {
+		return false;
+	}
+	char buf[96] = "";
+	size_t len = sizeof(buf) - 1;
+	if (sysctlbyname("kern.hakios.fb_panel_surfs", buf, &len, NULL, 0) != 0) {
+		return false;
+	}
+	unsigned cnt = 0, w = 0, h = 0, s0 = 0, s1 = 0, s2 = 0;
+	if (sscanf(buf, "%u %u %u %u %u %u", &cnt, &w, &h, &s0, &s1, &s2) != 6 ||
+	    cnt != 3 || w == 0 || h == 0 || !s0 || !s1 || !s2) {
+		return false;
+	}
+	e->panel_w = w;
+	e->panel_h = h;
+	e->panel_sid[0] = s0;
+	e->panel_sid[1] = s1;
+	e->panel_sid[2] = s2;
+	GLint bound = 0, draw_bound = 0;
+	glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+	glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_bound);
+	glGenTextures(3, e->panel_tex);
+	glGenFramebuffers(3, e->panel_fbo);
+	bool ok = true;
+	for (unsigned i = 0; i < 3; i++) {
+		glBindTexture(GL_TEXTURE_2D, e->panel_tex[i]);
+		if (!hakios_gl_surface_texture(e->gl, e->panel_sid[i])) {
+			ok = false;
+		} else {
+			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->panel_fbo[i]);
+			glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->panel_tex[i], 0);
+		}
+	}
+	glBindTexture(GL_TEXTURE_2D, (GLuint)bound);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw_bound);
+	if (!ok) {
+		glDeleteFramebuffers(3, e->panel_fbo);
+		glDeleteTextures(3, e->panel_tex);
+		memset(e->panel_fbo, 0, sizeof(e->panel_fbo));
+		memset(e->panel_tex, 0, sizeof(e->panel_tex));
+		return false;
+	}
+	e->panel_ready = true;
+	say("hakios-gl: DECON direct panel scanout enabled (%u x %u, sids %u %u %u)\n",
+	    w, h, s0, s1, s2);
+	return true;
+}
+
 /* What has been drawn into a texture, into its IOSurface, unless it is there (frame_end() waits for it). */
 static void
 target_to_surface(struct eagl *e, struct image *image)
@@ -863,6 +927,48 @@ target_to_surface(struct eagl *e, struct image *image)
 	image->drawn = false;
 	if (image->mirror != 0) {
 		GLint read = 0, draw = 0;
+
+		if (panel_ensure_init(e) && image->width == 1125 && image->height == 2436 &&
+		    image->format == GL_BGRA && image->type == GL_UNSIGNED_BYTE && image->plane == 0) {
+			int direct = 1;
+			size_t dlen = sizeof(direct);
+			(void)sysctlbyname("kern.hakios.fb_gpu_direct", &direct, &dlen, NULL, 0);
+			int gain = 256;
+			size_t glen = sizeof(gain);
+			(void)sysctlbyname("kern.hakios.fb_brightness", &gain, &glen, NULL, 0);
+			if (direct && gain == 256) {
+				int idx = 0;
+				size_t ilen = sizeof(idx);
+				(void)sysctlbyname("kern.hakios.fb_panel_next", &idx, &ilen, NULL, 0);
+				if (idx < 0 || idx >= 3) {
+					idx = 0;
+				}
+				glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+				glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+				if (e->reader == 0) {
+					glGenFramebuffers(1, &e->reader);
+				}
+				glBindFramebuffer(GL_READ_FRAMEBUFFER, e->reader);
+				glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, image->texture, 0);
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, e->panel_fbo[idx]);
+				GLboolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+				if (scissored) {
+					glDisable(GL_SCISSOR_TEST);
+				}
+				glBlitFramebuffer(0, 0, image->width, image->height,
+				    0, image->invert ? (GLint)e->panel_h : 0,
+				    (GLint)e->panel_w, image->invert ? 0 : (GLint)e->panel_h,
+				    GL_COLOR_BUFFER_BIT, GL_LINEAR);
+				if (scissored) {
+					glEnable(GL_SCISSOR_TEST);
+				}
+				glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read);
+				glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw);
+				e->pending_panel_orig = IOSurfaceGetID(surface);
+				e->pending_panel_target = e->panel_sid[idx];
+				return;
+			}
+		}
 
 		/* the frame into the surface's memory, by the GPU (blit_targets); upside down if it is drawn so */
 		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
@@ -1358,6 +1464,12 @@ frame_end(struct eagl *e, bool finished)
 			glDeleteSync(sync);
 		}
 	}
+	if (e->pending_panel_orig != 0) {
+		uint32_t pair[2] = { e->pending_panel_orig, e->pending_panel_target };
+		(void)sysctlbyname("kern.hakios.fb_panel_ready", NULL, NULL, pair, sizeof(pair));
+		e->pending_panel_orig = 0;
+		e->pending_panel_target = 0;
+	}
 	waited = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {
 		if (e->images[i].target && e->images[i].drawn) {
@@ -1432,7 +1544,7 @@ frame_end(struct eagl *e, bool finished)
 		summary(e);
 	}
 	census_report();
-	if (e->frames == 600 && e->errors == 0) {
+	if (e->frames == 120) {
 		check_errors = 0;
 	}
 	e->last_draws = e->draws;

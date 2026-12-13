@@ -1305,6 +1305,11 @@ wallpaper_put(id window, id image)
 		((void (*)(id, SEL, hk_rect))objc_msgSend)(view, sel_registerName("setFrame:"), bounds);
 		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setOpaque:"), YES);
 		((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("addSubview:"), view);
+		((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("bringSubviewToFront:"), view);
+		id vlayer = SEND(id, view, "layer");
+		if (vlayer != NULL) {
+			((void (*)(id, SEL, double))objc_msgSend)(vlayer, sel_registerName("setZPosition:"), 1000.0);
+		}
 		objc_setAssociatedObject(window, wallpaper_frozen_key, view, OBJC_ASSOCIATION_RETAIN);
 	} else {
 		objc_setAssociatedObject(window, wallpaper_frozen_key, window, OBJC_ASSOCIATION_ASSIGN);
@@ -1337,25 +1342,106 @@ wallpaper_home_showing(void)
 }
 
 static void
+hide_wallpaper_subviews(id view, int depth)
+{
+	if (view == NULL || depth > 5) {
+		return;
+	}
+	id subviews = SEND(id, view, "subviews");
+	unsigned long scount = subviews != NULL ? SEND(unsigned long, subviews, "count") : 0;
+	for (unsigned long si = 0; si < scount; si++) {
+		id sv = ((id (*)(id, SEL, unsigned long))objc_msgSend)(subviews, sel_registerName("objectAtIndex:"), si);
+		const char *sname = object_getClassName(sv);
+		if (strcasestr(sname, "wallpaper") != NULL || strcasestr(sname, "poster") != NULL) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(sv, sel_registerName("setHidden:"), YES);
+		} else {
+			hide_wallpaper_subviews(sv, depth + 1);
+		}
+	}
+}
+
+static void
 wallpaper_freeze_pass(unsigned attempt)
 {
 	id window = wallpaper_window();
 	id screen = SEND(id, objc_getClass("UIScreen"), "mainScreen");
 	double scale = screen != NULL ? ((double (*)(id, SEL))objc_msgSend)(screen, sel_registerName("scale")) : 3.0;
 
+	{
+		id app = SEND(id, objc_getClass("UIApplication"), "sharedApplication");
+		id windows = app != NULL ? SEND(id, app, "windows") : NULL;
+		unsigned long wcount = windows != NULL ? SEND(unsigned long, windows, "count") : 0;
+		id kept_img = NULL;
+		bool any_window = false;
+		for (unsigned long wi = 0; wi < wcount; wi++) {
+			id w = ((id (*)(id, SEL, unsigned long))objc_msgSend)(windows, sel_registerName("objectAtIndex:"), wi);
+			const char *wname = object_getClassName(w);
+			bool is_wp_win = (strcasestr(wname, "wallpaper") != NULL || strcasestr(wname, "poster") != NULL);
+			bool is_cs_win = (strcasestr(wname, "CoverSheet") != NULL);
+			if (!is_wp_win && !is_cs_win) {
+				continue;
+			}
+			if (is_cs_win) {
+				hide_wallpaper_subviews(w, 0);
+				continue;
+			}
+			any_window = true;
+			id existing = objc_getAssociatedObject(w, wallpaper_frozen_key);
+			if (existing != NULL) {
+				id kept_layer = (existing != w) ? SEND(id, existing, "layer") : NULL;
+				id wlayer = SEND(id, w, "layer");
+				id sublayers = wlayer != NULL ? SEND(id, SEND(id, wlayer, "sublayers"), "copy") : NULL;
+				unsigned long count = sublayers != NULL ? SEND(unsigned long, sublayers, "count") : 0;
+				for (unsigned long k = 0; k < count; k++) {
+					id sub = ((id (*)(id, SEL, unsigned long))objc_msgSend)(sublayers, sel_registerName("objectAtIndex:"), k);
+					if (sub != kept_layer) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(sub, sel_registerName("setHidden:"), YES);
+					}
+				}
+				if (existing != w) {
+					((void (*)(id, SEL, id))objc_msgSend)(w, sel_registerName("bringSubviewToFront:"), existing);
+				}
+			} else if (!wallpaper_hide_only) {
+				hk_rect bounds = ((hk_rect (*)(id, SEL))objc_msgSend)(w, sel_registerName("bounds"));
+				if (kept_img == NULL) {
+					kept_img = wallpaper_kept_picture(bounds.width, bounds.height, scale);
+				}
+				if (kept_img != NULL) {
+					wallpaper_put(w, kept_img);
+				}
+			}
+		}
+		if (any_window && (kept_img != NULL || (window != NULL && objc_getAssociatedObject(window, wallpaper_frozen_key) != NULL))) {
+			if (attempt < 720) {
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+					wallpaper_freeze_pass(attempt + 1);
+				});
+			}
+			return;
+		}
+	}
 	if (window != NULL && objc_getAssociatedObject(window, wallpaper_frozen_key) != NULL) {
+		if (attempt < 720) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+				wallpaper_freeze_pass(attempt + 1);
+			});
+		}
 		return;
 	}
 	if (window != NULL && !wallpaper_hide_only) {
 		hk_rect bounds = ((hk_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds"));
+		id image = wallpaper_kept_picture(bounds.width, bounds.height, scale);
 
-		if (bounds.width != 375 || bounds.height != 812 || scale != 3.0) {
-			id image = wallpaper_kept_picture(bounds.width, bounds.height, scale);
-
-			if (image != NULL) {
-				wallpaper_put(window, image);
-				return;
+		if (image != NULL) {
+			wallpaper_put(window, image);
+			if (attempt < 720) {
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+					wallpaper_freeze_pass(attempt + 1);
+				});
 			}
+			return;
+		}
+		if (bounds.width != 375 || bounds.height != 812 || scale != 3.0) {
 			say("hakios: SpringBoard: wallpaper_freeze: no picture kept for this screen (%gx%g at %g): a boot at the iPhone X's screen first\n",
 			    bounds.width, bounds.height, scale);
 			return;

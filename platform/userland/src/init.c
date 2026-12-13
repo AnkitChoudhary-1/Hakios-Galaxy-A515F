@@ -267,6 +267,16 @@ flash_root(const char *dev)
 	mount_cryptex("OS", ",c=1", devpath);
 	mount_cryptex("App", ",c=2", devpath);
 	check(bind_dir("/private/preboot/redwood", "/redwood"), "this image back on /redwood");
+	{
+		char apps_spec[128];
+
+		strcpy(apps_spec, join(devpath, ",b=2042368", ""));
+		if (mount("apfs", "/private/preboot/apps", MNT_RDONLY, (void *)apps_spec) == 0) {
+			check(1, "the flash apps volume on /private/preboot/apps");
+		} else {
+			printf("  apps volume at %s: %s (skipped)\n", apps_spec, strerror(errno));
+		}
+	}
 
 
 

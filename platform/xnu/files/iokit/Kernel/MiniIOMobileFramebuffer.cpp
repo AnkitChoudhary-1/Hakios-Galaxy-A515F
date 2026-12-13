@@ -230,6 +230,12 @@ static uint32_t gDeconDoubleActive, gDeconTrigActive, gDeconSwaps, gDeconReplace
 static uint32_t gDeconActiveAddr, gDeconRequestedAddr, gDeconPhysAddrs[3];
 static uint32_t gFBLogicalW, gFBLogicalH, gFBPanelW, gFBPanelH, gFBScaleReported, gFBRowBytesReported;
 static char gDeconSetupNote[200];
+static uint32_t gPanelSids[3], gPanelCount, gPanelW, gPanelH, gPanelPhys[3], gPanelZeroCpuSwaps;
+static vm_offset_t gPanelIdma;
+static uint32_t gPanelReadyOrig, gPanelReadyTarget;
+static uint32_t gEnableGpuDirect = 0;
+SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_gpu_direct, CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gEnableGpuDirect, 0, "enable zero-CPU GPU direct panel scanout");
+static uint32_t gPanelLastPicked;
 static int
 fb_present SYSCTL_HANDLER_ARGS
 {
@@ -238,7 +244,7 @@ fb_present SYSCTL_HANDLER_ARGS
 	snprintf(text, sizeof(text),
 	    "scanout_buffers=%u submitted_frames=%u sampled_active_changes=%u cpu_layers=%u "
 	    "cpu_present_us_total=%llu fence_timeout_drops=%u active_intervals=%u active_interval_us_total=%llu over_20ms=%u "
-	    "decon_double=%u decon_trig=%u shown_idx=%u swaps=%u replaced=%u late=%u "
+	    "decon_double=%u decon_trig=%u shown_idx=%u swaps=%u replaced=%u late=%u gpu_direct=%u "
 	    "phys=%#x,%#x,%#x active=%#x requested=%#x logical=%ux%u panel=%ux%u scale=%u rowbytes=%u note=\"%s\"",
 	    __atomic_load_n(&gPresentBuffers, __ATOMIC_RELAXED), __atomic_load_n(&gPresentFrames, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gActiveChanges, __ATOMIC_RELAXED), __atomic_load_n(&gPresentCpuLayers, __ATOMIC_RELAXED),
@@ -248,6 +254,7 @@ fb_present SYSCTL_HANDLER_ARGS
 	    __atomic_load_n(&gDeconDoubleActive, __ATOMIC_RELAXED), __atomic_load_n(&gDeconTrigActive, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDeconShown, __ATOMIC_RELAXED), __atomic_load_n(&gDeconSwaps, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDeconReplaced, __ATOMIC_RELAXED), __atomic_load_n(&gDeconLate, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPanelZeroCpuSwaps, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDeconPhysAddrs[0], __ATOMIC_RELAXED), __atomic_load_n(&gDeconPhysAddrs[1], __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDeconPhysAddrs[2], __ATOMIC_RELAXED), __atomic_load_n(&gDeconActiveAddr, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gDeconRequestedAddr, __ATOMIC_RELAXED),
@@ -259,6 +266,63 @@ fb_present SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_present, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     0, 0, fb_present, "A", "Framebuffer presentation counters (active intervals up to 100 ms)");
+
+static int
+fb_panel_surfs SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[96];
+	snprintf(text, sizeof(text), "%u %u %u %u %u %u",
+	    __atomic_load_n(&gPanelCount, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPanelW, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPanelH, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPanelSids[0], __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPanelSids[1], __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPanelSids[2], __ATOMIC_RELAXED));
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_panel_surfs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, fb_panel_surfs, "A", "DECON physical panel IOSurface IDs");
+
+static int
+fb_panel_next SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	static uint32_t gPanelRR;
+	uint32_t count = __atomic_load_n(&gPanelCount, __ATOMIC_RELAXED);
+	uint32_t idx = count ? (__atomic_fetch_add(&gPanelRR, 1u, __ATOMIC_RELAXED) % count) : 0;
+	if (count >= 2 && gPanelIdma != 0) {
+		uint32_t active = *(volatile uint32_t *)(gPanelIdma + 0x840);
+		uint32_t requested = *(volatile uint32_t *)(gPanelIdma + 0x40);
+		uint32_t last = __atomic_load_n(&gPanelLastPicked, __ATOMIC_RELAXED);
+		for (uint32_t tries = 0; tries < count &&
+		    (gPanelPhys[idx] == active || gPanelPhys[idx] == requested || (count >= 3 && idx == last)); tries++) {
+			idx = (idx + 1) % count;
+		}
+		__atomic_store_n(&gPanelLastPicked, idx, __ATOMIC_RELAXED);
+	}
+	return sysctl_handle_int(oidp, &idx, 0, req);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_panel_next, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, fb_panel_next, "I", "Free DECON panel buffer index");
+
+static int
+fb_panel_ready SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	uint32_t pair[2] = { 0, 0 };
+	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(pair)) {
+		return EINVAL;
+	}
+	int error = SYSCTL_IN(req, pair, sizeof(pair));
+	if (error == 0) {
+		__atomic_store_n(&gPanelReadyTarget, pair[1], __ATOMIC_RELAXED);
+		__atomic_store_n(&gPanelReadyOrig, pair[0], __ATOMIC_RELEASE);
+	}
+	return error;
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_panel_ready, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, fb_panel_ready, "-", "Register GPU-blitted panel IOSurface for next swap");
 
 /* Apply software brightness to the final pixels when the platform has no panel brightness driver. */
 static TUNABLE(uint32_t, gFBDim, "fb_dim", 0);
@@ -395,6 +459,7 @@ static TUNABLE(uint32_t, gDeconDouble, "fb_decon_double", 0);
 static TUNABLE(uint64_t, gDeconSecond, "fb_decon_second", 0);   /* the second buffer's physical address, if the firmware keeps one */
 static TUNABLE(uint64_t, gDeconThird, "fb_decon_third", 0);     /* ... and a third's (with fb_decon_second) */
 static TUNABLE(uint32_t, gDeconSwitchIdle, "fb_decon_switch_idle", 0);  /* a test: hand a frame over only between transfers */
+static TUNABLE(uint32_t, gScaler, "fb_scaler", 0);
 static vm_offset_t deconRegisters(void);
 
 static uint64_t
@@ -616,6 +681,7 @@ public:
 	unsigned fDoubleShown;
 	uint8_t * fDoubleBase[3];
 	uint32_t fDoublePhys[3];
+	MiniIOSurface * fPanelSurf[3];
 	unsigned fDoubleCount;                          /* 2, or 3 with fb_decon_third */
 	unsigned fDoubleNext;                           /* (three: the buffer this frame is written into) */
 	uint32_t fDoubleReplaced;                       /* (three: frames handed over and replaced before DECON took them) */
@@ -638,6 +704,22 @@ public:
 	void deconAfter(void);
 	void deconProbe(void);
 	static void deconProbeMain(void * self, wait_result_t result);
+	/* fb_scaler=1: Exynos 9611 DECON DPP hardware scaler (dpp0) */
+	bool fScalerReady, fScalerOn, fScanPending;
+	vm_offset_t fDma5, fDpp5, fDppT;
+	int fWin;
+	uint32_t fScanCh, fScanAsked, fStatScan, fStatScanNotTaken;
+	uint64_t fScanStart, fStatScanWait;
+	MiniIOSurface * fScanShown;
+	MiniIOSurface * fScanNext;
+	char fScalerWhy[160];
+	char fScalerLog[512];
+	bool scalerLatchWait(uint32_t mask);
+	void scalerSetup(void);
+	bool scalerFits(const uint8_t * swap, MiniIOSurface ** surfaces);
+	bool scalerWait(void);
+	void scalerShow(MiniIOSurface * s);
+	void scalerOff(const char * why, bool forever);
 public:
 	void benchDraw(MiniIOSurface * s);              /* fb_bench: drawRows alone, outside a frame */
 	static IOMobileFramebuffer * gBenchSelf;
@@ -785,7 +867,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fDecon = deconRegisters();
 	if (fDecon != 0) {
 		fDeconTrig = gDeconTrig != 0;
-		if (gDeconProbe && kernel_thread_start(deconProbeMain, this, &thread) == KERN_SUCCESS) {
+		if ((gDeconProbe || gScaler) && kernel_thread_start(deconProbeMain, this, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
 	}
@@ -1268,8 +1350,55 @@ IOMobileFramebuffer * IOMobileFramebuffer::gBenchSelf;
 #define DECON_SHADOW_GLOBAL     (1u << 31)
 #define DECON_SHADOW_WINDOWS    0x3fu                   /* each window's own update, SHADOW_REG_UPDATE_REQ_FOR_DECON */
 #define IDMA_ENABLE_REG         0x000
+#define  IDMA_SFR_UPDATE_FORCE  (1u << 4)
+#define IDMA_IRQ_REG            0x004
+#define  IDMA_IRQ_ERRORS        ((1u << 24) | (1u << 23) | (1u << 22) | (1u << 21) | (1u << 19) | (1u << 17))
+#define  IDMA_IRQ_PENDING       (0x1FBu << 16)
+#define IDMA_IN_CON_REG         0x008
+#define IDMA_OUT_CON_REG        0x00C
+#define IDMA_SRC_SIZE_REG       0x010
+#define IDMA_SRC_OFFSET_REG     0x014
+#define IDMA_IMG_SIZE_REG       0x018
 #define IDMA_BASE_ADDR_Y        0x040
+#define IDMA_IN_REQ_DEST_REG    0x068                   /* cal_9610/regs-dpp.h: IDMA_IN_REQ_DEST */
+#define IDMA_CFG_ERR_STATE_REG  0x870
 #define IDMA_ACTIVE             0x800                   /* the channel's active registers, the ones it reads by (dma_dump_regs) */
+
+#define DECON_GLOBAL_CONTROL    0x000
+#define DECON_DATA_PATH_0       0x214
+#define DECON_DATA_PATH_1       0x218
+#define DECON_SHADOW_REGS       0x7000
+
+#define DPP_ENABLE_REG          0x0000
+#define  DPP_SFR_UPDATE_FORCE   (1u << 4)
+#define  DPP_ENABLE_COPIED      ((7u << 8) | (1u << 5) | (1u << 3))
+#define DPP_IRQ_REG             0x0004
+#define  DPP_IRQ_CONFIG_ERROR   (1u << 21)
+#define  DPP_IRQ_PENDING        (0x21u << 16)
+#define DPP_IN_CON_REG          0x0008
+#define DPP_IMG_SIZE_REG        0x0018
+#define DPP_SCALED_IMG_SIZE_REG 0x002C
+#define DPP_MAIN_H_RATIO_REG    0x0044
+#define DPP_MAIN_V_RATIO_REG    0x0048
+#define DPP_V_COEF(n, s, x)     (0x200 + (n) * 0x4 + (s) * 0x24 + (x) * 0x200)
+#define DPP_H_COEF(n, s, x)     (0x290 + (n) * 0x4 + (s) * 0x24 + (x) * 0x200)
+#define DPP_POSITION_REG(i)     (0x05B0 + 4 * (i))
+#define DPP_DYNAMIC_GATING_REG  0x0A54
+#define DPP_CFG_ERR_STATE_REG   0x0D08
+
+#define SCALER_CH               1u                      /* A51 dpp1 (0x14883000 / 0x14896000, attr=0x500f6): VGRFS scaler */
+
+static const int16_t scalerBicubic[9][4] = {
+	{    0,  512,    0,    0 },
+	{  -14,  507,   20,   -1 },
+	{  -24,  494,   46,   -4 },
+	{  -32,  472,   79,   -7 },
+	{  -36,  444,  116,  -12 },
+	{  -38,  410,  157,  -17 },
+	{  -38,  372,  200,  -22 },
+	{  -35,  331,  244,  -28 },
+	{  -32,  288,  288,  -32 },
+};
 
 static vm_offset_t
 deconRegisters(void)
@@ -1577,6 +1706,17 @@ IOMobileFramebuffer::deconDoubleSetup(void)
 			fDoubleShown = 0;
 			fDouble = true;
 			fDeconTrig = false;
+			for (unsigned p = 0; p < fDoubleCount; p++) {
+				fPanelSurf[p] = MiniIOSurfaceCreateWithPhysical(fPanelWidth, fPanelHeight, fRowBytes,
+				    FOURCC('B', 'G', 'R', 'A'), fDoublePhys[p]);
+				gPanelSids[p] = fPanelSurf[p] != NULL ? fPanelSurf[p]->sid : 0;
+				gPanelPhys[p] = fDoublePhys[p];
+			}
+			gPanelW = fPanelWidth;
+			gPanelH = fPanelHeight;
+			gPanelIdma = fDoubleIdma;
+			__atomic_store_n(&gPanelCount,
+			    (fDoubleCount == 3 && gPanelSids[0] && gPanelSids[1] && gPanelSids[2]) ? 3 : 0, __ATOMIC_RELEASE);
 			if (fDoubleCount == 3) {
 				snprintf(fDoubleSaid, sizeof(fDoubleSaid), "three framebuffers, %#x, %#x and %#x (the firmware's, fb_decon_second "
 				    "and fb_decon_third; %llu bytes)", fDoublePhys[0], fDoublePhys[1], fDoublePhys[2], size);
@@ -1621,6 +1761,325 @@ IOMobileFramebuffer::deconDoubleSetup(void)
 	IOLog("MiniIOMobileFramebuffer: fb_decon_double: %s\n", fDoubleSaid);
 }
 
+bool
+IOMobileFramebuffer::scalerLatchWait(uint32_t mask)
+{
+	for (uint32_t us = 0; us < DECON_WAIT_MS * 1000; us += 50) {
+		if (!(deconRead(fDecon, DECON_SHADOW) & mask)) {
+			return true;
+		}
+		IODelay(50);
+	}
+	return !(deconRead(fDecon, DECON_SHADOW) & mask);
+}
+
+void
+IOMobileFramebuffer::scalerSetup(void)
+{
+	static const struct {
+		uint32_t idma;
+		uint32_t dpp;
+		uint32_t ch;
+	} a51Channels[] = {
+		{ 0x14884000, 0x14895000, 0 },
+		{ 0x14883000, 0x14896000, 1 },
+		{ 0x14881000, 0x14891000, 2 },
+		{ 0x14882000, 0x14892000, 3 },
+	};
+	static const uint32_t idmaCopied[] = {
+		IDMA_IN_CON_REG, IDMA_OUT_CON_REG, 0x050 /* DEADLOCK_NUM */, 0x054 /* BUS_CON */,
+		0x058 /* DYNAMIC_GATING */, 0x05C /* RECOVERY_CTRL */, IDMA_IN_REQ_DEST_REG,
+	};
+	uint32_t paths0 = deconRead(fDecon, DECON_DATA_PATH_0), paths1 = deconRead(fDecon, DECON_DATA_PATH_1);
+	uint32_t w = fWidth, h = fHeight, pw = fPanelWidth, ph = fPanelHeight, a, b;
+	uint32_t scanDppPhys = 0;
+
+	if (fDoubleIdma == 0) {
+		strlcpy(fScalerWhy, "no S-Boot IDMA channel found", sizeof(fScalerWhy));
+		goto refused;
+	}
+	for (unsigned i = 0; i < sizeof(a51Channels) / sizeof(a51Channels[0]); i++) {
+		vm_offset_t idma = ml_io_map(a51Channels[i].idma, 0x1000);
+		if (idma != 0 && *(volatile uint32_t *)(idma + IDMA_BASE_ADDR_Y) == (uint32_t) vinfo.v_physaddr) {
+			fScanCh = a51Channels[i].ch;
+			scanDppPhys = a51Channels[i].dpp;
+			break;
+		}
+	}
+	if (scanDppPhys == 0) {
+		strlcpy(fScalerWhy, "no DPP matched S-Boot's channel", sizeof(fScalerWhy));
+		goto refused;
+	}
+	fWin = -1;
+	for (int win = 0; win < 4; win++) {
+		if (paths0 & (1u << (4 * win))) {
+			uint32_t ch = (paths1 >> (4 * win)) & 7;
+			if (ch == SCALER_CH) {
+				snprintf(fScalerWhy, sizeof(fScalerWhy), "window %d reads channel %u already", win, SCALER_CH);
+				goto refused;
+			}
+			if (ch == fScanCh && fWin < 0) {
+				fWin = win;
+			}
+		}
+	}
+	if (fWin < 0) {
+		snprintf(fScalerWhy, sizeof(fScalerWhy), "no enabled window reads channel %u (paths0=%#x paths1=%#x)", fScanCh, paths0, paths1);
+		goto refused;
+	}
+	{
+		vm_offset_t dmaCom = ml_io_map(0x14880000, 0x1000);
+		if (dmaCom != 0) {
+			uint32_t ver = *(volatile uint32_t *)(dmaCom + 0x000);
+			uint32_t qch = *(volatile uint32_t *)(dmaCom + 0x00C);
+			uint32_t cgen = *(volatile uint32_t *)(dmaCom + 0x014);
+			IOLog("MiniIOMobileFramebuffer: fb_scaler: DPU_DMA ver=%#x qch=%#x cgen=%#x\n", ver, qch, cgen);
+			if (cgen != 0) {
+				*(volatile uint32_t *)(dmaCom + 0x014) = 0;
+				__asm__ volatile ("dsb sy");
+			}
+		}
+	}
+	fDma5 = ml_io_map(a51Channels[1].idma, 0x1000);
+	fDpp5 = ml_io_map(a51Channels[1].dpp, 0x1000);
+	fDppT = ml_io_map(scanDppPhys, 0x1000);
+	if (fDma5 == 0 || fDpp5 == 0 || fDppT == 0) {
+		strlcpy(fScalerWhy, "channel 0 not mapped", sizeof(fScalerWhy));
+		goto refused;
+	}
+	*(volatile uint32_t *)(fDma5 + IDMA_SRC_OFFSET_REG) = 0x00020004;
+	*(volatile uint32_t *)(fDpp5 + DPP_IMG_SIZE_REG) = 0x00100020;
+	__asm__ volatile ("dsb sy");
+	a = *(volatile uint32_t *)(fDma5 + IDMA_SRC_OFFSET_REG);
+	b = *(volatile uint32_t *)(fDpp5 + DPP_IMG_SIZE_REG);
+	if (a != 0x00020004 || b != 0x00100020) {
+		snprintf(fScalerWhy, sizeof(fScalerWhy), "channel 0 registers do not hold what is written (IDMA %#x, DPP %#x)", a, b);
+		goto refused;
+	}
+	if ((*(volatile uint32_t *)(fDoubleIdma + IDMA_SRC_SIZE_REG) & 0xffff) * 4 != fRowBytes) {
+		snprintf(fScalerWhy, sizeof(fScalerWhy), "S-Boot's channel size %#x != %u bytes/row",
+		    *(volatile uint32_t *)(fDoubleIdma + IDMA_SRC_SIZE_REG), fRowBytes);
+		goto refused;
+	}
+
+	*(volatile uint32_t *)(fDma5 + IDMA_ENABLE_REG) = *(volatile uint32_t *)(fDoubleIdma + IDMA_ENABLE_REG) & 0xff000200u;
+	*(volatile uint32_t *)(fDma5 + IDMA_IRQ_REG) = IDMA_IRQ_PENDING | (*(volatile uint32_t *)(fDoubleIdma + IDMA_IRQ_REG) & 0xffffu);
+	for (unsigned i = 0; i < sizeof(idmaCopied) / sizeof(idmaCopied[0]); i++) {
+		*(volatile uint32_t *)(fDma5 + idmaCopied[i]) = *(volatile uint32_t *)(fDoubleIdma + idmaCopied[i]);
+	}
+	*(volatile uint32_t *)(fDma5 + IDMA_SRC_OFFSET_REG) = 0;
+	*(volatile uint32_t *)(fDma5 + IDMA_SRC_SIZE_REG) = (h << 16) | w;
+	*(volatile uint32_t *)(fDma5 + IDMA_IMG_SIZE_REG) = (h << 16) | w;
+	*(volatile uint32_t *)(fDma5 + IDMA_BASE_ADDR_Y) = (uint32_t) vinfo.v_physaddr;
+
+	*(volatile uint32_t *)(fDpp5 + DPP_ENABLE_REG) = *(volatile uint32_t *)(fDppT + DPP_ENABLE_REG) & DPP_ENABLE_COPIED;
+	*(volatile uint32_t *)(fDpp5 + DPP_IRQ_REG) = DPP_IRQ_PENDING | (*(volatile uint32_t *)(fDppT + DPP_IRQ_REG) & 0xffffu);
+	*(volatile uint32_t *)(fDpp5 + DPP_IN_CON_REG) = *(volatile uint32_t *)(fDppT + DPP_IN_CON_REG);
+	for (uint32_t r = 0x30; r <= 0x40; r += 4) {
+		*(volatile uint32_t *)(fDpp5 + r) = *(volatile uint32_t *)(fDppT + r);
+	}
+	*(volatile uint32_t *)(fDpp5 + DPP_DYNAMIC_GATING_REG) = *(volatile uint32_t *)(fDppT + DPP_DYNAMIC_GATING_REG);
+	*(volatile uint32_t *)(fDpp5 + DPP_IMG_SIZE_REG) = (h << 16) | w;
+	*(volatile uint32_t *)(fDpp5 + DPP_SCALED_IMG_SIZE_REG) = (ph << 16) | pw;
+	*(volatile uint32_t *)(fDpp5 + DPP_MAIN_H_RATIO_REG) = (uint32_t) (((uint64_t) w << 20) / pw);
+	*(volatile uint32_t *)(fDpp5 + DPP_MAIN_V_RATIO_REG) = (uint32_t) (((uint64_t) h << 20) / ph);
+	for (unsigned n = 0; n < 9; n++) {
+		for (unsigned x = 0; x < 2; x++) {
+			for (unsigned t = 0; t < 4; t++) {
+				*(volatile uint32_t *)(fDpp5 + DPP_V_COEF(n, t, x)) = (uint32_t) scalerBicubic[n][t] & 0x7ff;
+			}
+			for (unsigned t = 0; t < 8; t++) {
+				*(volatile uint32_t *)(fDpp5 + DPP_H_COEF(n, t, x)) =
+				    (uint32_t) (t >= 2 && t <= 5 ? scalerBicubic[n][t - 2] : 0) & 0x7ff;
+			}
+		}
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		*(volatile uint32_t *)(fDpp5 + DPP_POSITION_REG(i)) = 0;
+	}
+	__asm__ volatile ("dsb sy");
+	*(volatile uint32_t *)(fDma5 + IDMA_ENABLE_REG) |= IDMA_SFR_UPDATE_FORCE;
+	*(volatile uint32_t *)(fDpp5 + DPP_ENABLE_REG) |= DPP_SFR_UPDATE_FORCE;
+	__asm__ volatile ("dsb sy");
+	fScalerReady = true;
+	snprintf(fScalerLog, sizeof(fScalerLog),
+	    "ch%u win%d (S-Boot ch%u) %ux%u->%ux%u ratios=%#x/%#x paths0=%#x paths1=%#x paths2=%#x win0=%#x win1=%#x "
+	    "SB_IDMA(en=%#x in=%#x out=%#x req=%#x) SB_DPP(en=%#x in=%#x) "
+	    "D0_IDMA(en=%#x in=%#x cfg=%#x) D0_DPP(en=%#x in=%#x cfg=%#x)",
+	    SCALER_CH, fWin, fScanCh, w, h, pw, ph,
+	    *(volatile uint32_t *)(fDpp5 + DPP_MAIN_H_RATIO_REG), *(volatile uint32_t *)(fDpp5 + DPP_MAIN_V_RATIO_REG),
+	    paths0, paths1, deconRead(fDecon, 0x230),
+	    deconRead(fDecon, 0x1000 + fWin * 0x30), deconRead(fDecon, 0x1004 + fWin * 0x30),
+	    *(volatile uint32_t *)(fDoubleIdma + IDMA_ENABLE_REG), *(volatile uint32_t *)(fDoubleIdma + IDMA_IN_CON_REG),
+	    *(volatile uint32_t *)(fDoubleIdma + IDMA_OUT_CON_REG), *(volatile uint32_t *)(fDoubleIdma + IDMA_IN_REQ_DEST_REG),
+	    *(volatile uint32_t *)(fDppT + DPP_ENABLE_REG), *(volatile uint32_t *)(fDppT + DPP_IN_CON_REG),
+	    *(volatile uint32_t *)(fDma5 + IDMA_ENABLE_REG), *(volatile uint32_t *)(fDma5 + IDMA_IN_CON_REG),
+	    *(volatile uint32_t *)(fDma5 + IDMA_CFG_ERR_STATE_REG),
+	    *(volatile uint32_t *)(fDpp5 + DPP_ENABLE_REG), *(volatile uint32_t *)(fDpp5 + DPP_IN_CON_REG),
+	    *(volatile uint32_t *)(fDpp5 + DPP_CFG_ERR_STATE_REG));
+	IOLog("MiniIOMobileFramebuffer: fb_scaler: %s\n", fScalerLog);
+	return;
+refused:
+	IOLog("MiniIOMobileFramebuffer: fb_scaler: not used: %s\n", fScalerWhy);
+}
+
+bool
+IOMobileFramebuffer::scalerFits(const uint8_t * swap, MiniIOSurface ** surfaces)
+{
+	MiniIOSurface * s = surfaces[0];
+	int32_t src[4], dst[4];
+
+	if (!fScalerReady || s == NULL || swapWord(swap, SWAP_SURFACE(1)) != 0 ||
+	    swapWord(swap, SWAP_SURFACE(2)) != 0 || swapWord(swap, SWAP_SURFACE(3)) != 0) {
+		return false;
+	}
+	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+
+	const char *why = s->phys == 0 ? "its memory is not in one piece" :
+	    s->info.planeCount != 0 || s->info.bytesPerElement != 4 || s->info.pixelFormat != 0x42475241 ? "not BGRA" :
+	    s->info.width != fWidth || s->info.height != fHeight ? "not the display's size" :
+	    s->info.bytesPerRow % 16 != 0 || s->info.bytesPerRow / 4 < fWidth || s->info.bytesPerRow / 4 > 0x3fff ? "its rows" :
+	    s->phys + s->info.offset + (uint64_t) s->info.bytesPerRow * fHeight > (1ULL << 32) ? "above 4 GB" :
+	    src[0] != 0 || src[1] != 0 || src[2] != (int32_t) fWidth || src[3] != (int32_t) fHeight ? "a part of it" :
+	    dst[0] != 0 || dst[1] != 0 || dst[2] != (int32_t) fWidth || dst[3] != (int32_t) fHeight ? "not the whole screen" : NULL;
+
+	if (why != NULL) {
+		static const char *said[8];
+		unsigned i = 0;
+
+		while (i < 8 && said[i] != NULL && said[i] != why) {
+			i++;
+		}
+		if (i < 8 && said[i] == NULL) {
+			said[i] = why;
+			IOLog("MiniIOMobileFramebuffer: fb_scaler: surface %u (%ux%u '%.4s', %u bytes/row, at %#llx) by CPU: %s\n",
+			    s->sid, s->info.width, s->info.height, (const char *) &s->info.pixelFormat, s->info.bytesPerRow, s->phys, why);
+		}
+		return false;
+	}
+	return true;
+}
+
+bool
+IOMobileFramebuffer::scalerWait(void)
+{
+	uint32_t mask = DECON_SHADOW_GLOBAL | (1u << fWin), irq, dppIrq, cfg, idmaCfg, inUse, pathInUse;
+	uint64_t began = mach_absolute_time();
+	bool taken;
+
+	if (!fScanPending) {
+		return true;
+	}
+	taken = scalerLatchWait(mask);
+	fStatScanWait += mach_absolute_time() - began;
+	fScanPending = false;
+	irq = *(volatile uint32_t *)(fDma5 + IDMA_IRQ_REG);
+	dppIrq = *(volatile uint32_t *)(fDpp5 + DPP_IRQ_REG);
+	cfg = *(volatile uint32_t *)(fDpp5 + DPP_CFG_ERR_STATE_REG);
+	idmaCfg = *(volatile uint32_t *)(fDma5 + IDMA_CFG_ERR_STATE_REG);
+	inUse = *(volatile uint32_t *)(fDma5 + IDMA_ACTIVE + IDMA_BASE_ADDR_Y);
+	pathInUse = deconRead(fDecon, DECON_SHADOW_REGS + DECON_DATA_PATH_1);
+	if (fStatScan <= 3 || !taken || (irq & IDMA_IRQ_ERRORS) || (dppIrq & DPP_IRQ_CONFIG_ERROR) || (cfg & 0x1f) || (idmaCfg & 0x7ff)) {
+		uint64_t since;
+
+		absolutetime_to_nanoseconds(mach_absolute_time() - fScanStart, &since);
+		IOLog("MiniIOMobileFramebuffer: fb_scaler: frame %u %s after %llu us: IDMA irq %#x cfg %#x, base %#x (asked %#x); "
+		    "DPP irq %#x cfg %#x; paths %#x; global %#x\n",
+		    fStatScan, taken ? "taken" : "NOT taken", since / 1000, irq, idmaCfg, inUse, fScanAsked, dppIrq, cfg,
+		    pathInUse, deconRead(fDecon, DECON_GLOBAL_CONTROL));
+	}
+	if ((irq & IDMA_IRQ_ERRORS) || (dppIrq & DPP_IRQ_CONFIG_ERROR) || (cfg & 0x1f) || (idmaCfg & 0x7ff)) {
+		char why[140];
+
+		snprintf(why, sizeof(why), "ch %u error (IDMA irq %#x cfg %#x, DPP irq %#x cfg %#x)", SCALER_CH, irq, idmaCfg, dppIrq, cfg);
+		scalerOff(why, true);
+		return false;
+	}
+	if (!taken) {
+		if (++fStatScanNotTaken >= 3) {
+			scalerOff("the switch is not taken", true);
+			return false;
+		}
+		return true;
+	}
+	if (fScanShown != NULL) {
+		MiniIOSurfaceUse(fScanShown, -1);
+		MiniIOSurfaceDrop(fScanShown);
+	}
+	fScanShown = fScanNext;
+	fScanNext = NULL;
+	return true;
+}
+
+void
+IOMobileFramebuffer::scalerShow(MiniIOSurface * s)
+{
+	uint32_t base = (uint32_t) (s->phys + s->info.offset);
+
+	if (!scalerWait()) {
+		return;
+	}
+	*(volatile uint32_t *)(fDma5 + IDMA_BASE_ADDR_Y) = base;
+	*(volatile uint32_t *)(fDma5 + IDMA_SRC_SIZE_REG) = (fHeight << 16) | (s->info.bytesPerRow / 4);
+	if (!fScalerOn) {
+		uint32_t paths1 = deconRead(fDecon, DECON_DATA_PATH_1);
+
+		__asm__ volatile ("dsb sy");
+		*(volatile uint32_t *)(fDma5 + IDMA_ENABLE_REG) |= IDMA_SFR_UPDATE_FORCE;
+		deconWrite(fDecon, DECON_DATA_PATH_1, (paths1 & ~(7u << (4 * fWin))) | (SCALER_CH << (4 * fWin)));
+		IOLog("MiniIOMobileFramebuffer: fb_scaler: on: window %d reads channel %u (surface %u at %#x, %u bytes/row)\n",
+		    fWin, SCALER_CH, s->sid, base, s->info.bytesPerRow);
+	}
+	__asm__ volatile ("dsb sy");
+	deconWrite(fDecon, DECON_SHADOW, deconRead(fDecon, DECON_SHADOW) | DECON_SHADOW_GLOBAL | (1u << fWin));
+	if (fScanNext != NULL) {
+		MiniIOSurfaceUse(fScanNext, -1);
+		MiniIOSurfaceDrop(fScanNext);
+	}
+	fScanNext = MiniIOSurfaceCopy(s->sid);
+	MiniIOSurfaceUse(fScanNext, 1);
+	fScanAsked = base;
+	fScanStart = mach_absolute_time();
+	fScanPending = true;
+	fScalerOn = true;
+	fStatScan++;
+	(void) scalerWait();
+}
+
+void
+IOMobileFramebuffer::scalerOff(const char * why, bool forever)
+{
+	if (forever && fScalerReady) {
+		fScalerReady = false;
+		strlcpy(fScalerWhy, why, sizeof(fScalerWhy));
+		IOLog("MiniIOMobileFramebuffer: fb_scaler: off for the rest of this boot: %s\n", why);
+	}
+	if (!fScalerOn) {
+		return;
+	}
+	uint32_t paths1 = deconRead(fDecon, DECON_DATA_PATH_1), mask = DECON_SHADOW_GLOBAL | (1u << fWin);
+
+	deconWrite(fDecon, DECON_DATA_PATH_1, (paths1 & ~(7u << (4 * fWin))) | (fScanCh << (4 * fWin)));
+	deconWrite(fDecon, DECON_SHADOW, deconRead(fDecon, DECON_SHADOW) | mask);
+	scalerLatchWait(mask);
+	if (fScanShown != NULL) {
+		MiniIOSurfaceUse(fScanShown, -1);
+		MiniIOSurfaceDrop(fScanShown);
+		fScanShown = NULL;
+	}
+	if (fScanNext != NULL) {
+		MiniIOSurfaceUse(fScanNext, -1);
+		MiniIOSurfaceDrop(fScanNext);
+		fScanNext = NULL;
+	}
+	fScanPending = false;
+	fScalerOn = false;
+	if (forever) {
+		IOLog("MiniIOMobileFramebuffer: fb_scaler: window %d back on channel %u (%s)\n", fWin, fScanCh, why);
+	}
+}
+
 void
 IOMobileFramebuffer::deconProbeMain(void * self, wait_result_t result __unused)
 {
@@ -1634,7 +2093,13 @@ IOMobileFramebuffer::deconProbe(void)
 {
 	vm_offset_t d = fDecon;
 
-	IOSleep(100000);
+	IOSleep(5000);
+	if (gScaler && !fScalerReady) {
+		IOLockLock(fLock);
+		scalerSetup();
+		IOLockUnlock(fLock);
+	}
+	IOSleep(95000);
 	{
 		/* the DPP input channels: which reads what (fb_decon_double) */
 		static const uint32_t channels[] = { 0x14884000, 0x14883000, 0x14881000, 0x14882000 };
@@ -1771,6 +2236,11 @@ IOMobileFramebuffer::deconProbe(void)
 		    "GPU submissions held for a surface being shown, 30 s: %u (%llu us each, %u in vain)\n",
 		    fDoubleSwaps, fDoubleLate, DECON_WAIT_MS, *(volatile uint32_t *)(fDoubleIdma + IDMA_BASE_ADDR_Y),
 		    waits, waits != 0 ? waited / waits : 0, timeouts);
+		if (fScalerLog[0]) {
+			IOLog("MiniIOMobileFramebuffer: fb_scaler_probe: %s\n", fScalerLog);
+		} else if (fScalerWhy[0]) {
+			IOLog("MiniIOMobileFramebuffer: fb_scaler_probe: why=%s\n", fScalerWhy);
+		}
 		IOSleep(30000);
 	}
 	uint32_t trig = deconRead(d, DECON_TRIG), enable = deconRead(d, DECON_INT_ENABLE);
@@ -1786,7 +2256,12 @@ IOMobileFramebuffer::deconProbe(void)
 			IOLog("MiniIOMobileFramebuffer: fb_decon_trig: %u frames sent one by one so far, %u waits for the transfer before "
 			    "(%u gave up); %u transfers while a frame was written; %u begun after \"done\", waited out\n", fDeconFrames,
 			    fDeconWaitDone, fDeconLate, fDeconTorn, fDeconExtra);
-			IOSleep(30000);
+			if (fScalerLog[0]) {
+			IOLog("MiniIOMobileFramebuffer: fb_scaler_probe: %s\n", fScalerLog);
+		} else if (fScalerWhy[0]) {
+			IOLog("MiniIOMobileFramebuffer: fb_scaler_probe: why=%s\n", fScalerWhy);
+		}
+		IOSleep(30000);
 		}
 		return;
 	}
@@ -2257,9 +2732,19 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	unsigned slot = (fSwapFirst + fSwapsWaiting) % SWAP_QUEUE;
 
 	memcpy(fSwap[slot], swap, SWAP_SIZE);
+	bool singleLayer = swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 &&
+	    swapWord(swap, SWAP_SURFACE(3)) == 0;
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
+		if (__atomic_load_n(&gEnableGpuDirect, __ATOMIC_RELAXED) && layer == 0 && sid != 0 &&
+		    sid == __atomic_load_n(&gPanelReadyOrig, __ATOMIC_ACQUIRE)) {
+			uint32_t target = __atomic_load_n(&gPanelReadyTarget, __ATOMIC_RELAXED);
+			if (target != 0) {
+				sid = target;
+			}
+			__atomic_store_n(&gPanelReadyOrig, 0, __ATOMIC_RELEASE);
+		}
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
 		MiniIOSurfaceUse(fSwapSurfaces[slot][layer], +1);       /* in use to CoreAnimation until it is copied out */
 	}
@@ -2521,7 +3006,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			began = mach_absolute_time();
 		}
 	}
-	deconBefore();
 	shown = began;
 	/* its turn has come: the swap after it may be handed over */
 	releaseSwapSlot();
@@ -2548,6 +3032,46 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
+	if (scalerFits(swap, surfaces)) {
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+		}
+		scalerShow(surfaces[0]);
+		layers = 1;
+		gShownSurface = surfaces[0]->sid;
+		__atomic_fetch_add(&gPanelZeroCpuSwaps, 1u, __ATOMIC_RELAXED);
+		drawn = mach_absolute_time();
+		drawnCPU = cpu_number();
+	} else {
+	if (fScalerOn) {
+		scalerOff("multi-layer or unscalable frame", false);
+	}
+	deconBefore();
+	int panelIdx = -1;
+	if (fDouble && fDoubleCount == 3 && surfaces[0] != NULL &&
+	    swapWord(swap, SWAP_SURFACE(1)) == 0 && swapWord(swap, SWAP_SURFACE(2)) == 0 && swapWord(swap, SWAP_SURFACE(3)) == 0) {
+		for (unsigned p = 0; p < fDoubleCount; p++) {
+			if (surfaces[0] == fPanelSurf[p]) {
+				panelIdx = (int) p;
+				break;
+			}
+		}
+	}
+	if (panelIdx >= 0) {
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+		}
+		fDoubleNext = (unsigned) panelIdx;
+		fBase = fDoubleBase[panelIdx];
+		layers = 1;
+		gShownSurface = surfaces[0]->sid;
+		__atomic_fetch_add(&gPanelZeroCpuSwaps, 1u, __ATOMIC_RELAXED);
+		drawn = mach_absolute_time();
+		drawnCPU = cpu_number();
+		deconAfter();
+	} else {
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
@@ -2602,6 +3126,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	drawn = mach_absolute_time();
 	drawnCPU = cpu_number();
 	deconAfter();
+	}
+	}
 	if (recorded != NULL) {
 		record(recorded);
 	}

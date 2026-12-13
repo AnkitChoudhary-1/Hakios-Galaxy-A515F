@@ -2408,6 +2408,37 @@ psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3)
  * /chosen/psci-entry-trampoline, writes its own entry into the slot (offset 8) through an uncached mapping and gives
  * the firmware the trampoline instead. The new core runs it with its MMU and caches off, from memory.
  */
+/*
+ * a51: contiguous memory below 4 GB for DECON's DPP hardware scaler DMA
+ * (MiniIOSurface.cpp, fb_scaler=1). Its base registers hold 32 bits.
+ */
+static uint64_t display_pool_base, display_pool_size;
+
+static void
+reserve_display_pool(void)
+{
+	static const uint64_t sizes[] = { 64ULL << 20 };
+
+	if (display_pool_size != 0 || PLAT != &platform_a51) {
+		if (display_pool_size) {
+			print("display pool: %x size %x (reused)\n", display_pool_base, display_pool_size);
+		}
+		return;
+	}
+	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		uint64_t at = 0xFFFFF000ULL;
+
+		if (!EFI_ERROR(BS->allocate_pages(AllocateMaxAddress, EfiLoaderData, sizes[i] >> 12, &at)) &&
+		    at + sizes[i] <= 0x100000000ULL) {
+			display_pool_base = at;
+			display_pool_size = sizes[i];
+			print("display pool: %x size %x\n", display_pool_base, display_pool_size);
+			return;
+		}
+	}
+	print("display pool: not even 64 MB below 4 GB\n");
+}
+
 static uint64_t psci_trampoline_pa;
 
 static void
@@ -3376,6 +3407,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	/* what MobileGestalt answers "main screen scale" from: 3 device pixels per point */
 	dt_prop_u32(&w, "display-scale", 3);
 	dt_prop_u32(&w, "display-rotation", 0);
+	if (display_pool_size != 0) {
+		dt_prop_u64(&w, "display-pool-base", display_pool_base);
+		dt_prop_u64(&w, "display-pool-size", display_pool_size);
+	}
 	/* how the kernel is to ask the firmware for more cores (PSCI) */
 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
 	if (plat->psci_entry_low) {
@@ -4510,6 +4545,7 @@ efi_main(efi_handle image, efi_system_table *st)
 	print("platform %s\n", PLAT->name);
 	if (PLAT == &platform_a51) {
 		ufs_survey();           /* read only: what its UEFI's UFS driver sees (no kernel runs here yet to ask for it) */
+		reserve_display_pool();
 	}
 
 	install_exception_hook();

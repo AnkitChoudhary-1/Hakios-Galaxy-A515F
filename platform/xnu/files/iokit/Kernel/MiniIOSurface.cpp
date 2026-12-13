@@ -11,6 +11,7 @@
 
 #include <IOKit/IOLib.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -153,6 +154,73 @@ static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 /* boot-arg surf_wrap=0: surfaces around the client's pictures refused, as before methodWrapClientImage (for comparing) */
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
+/*
+ * fb_scaler=1: a full-screen 32-bit surface is made of one piece of physical memory below 4 GB, so
+ * that the display controller's DMA can read it where it is (MiniIOMobileFramebuffer.cpp: the
+ * scaler shows CoreAnimation's frame without a copy). If no such piece can be had, it is made as
+ * any other, and shown by copying.
+ */
+static TUNABLE(uint32_t, gSurfaceContiguous, "fb_scaler", 0);
+#define SURFACE_CONTIGUOUS_FROM (1200000u)     /* pixels: full-screen (1125 x 2436 at 3x) */
+
+static bool
+surfaceContiguous(IOMemoryDescriptor * memory)
+{
+	IOByteCount length = 0;
+	addr64_t phys = memory->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+
+	return phys != 0 && length >= memory->getLength() && phys + memory->getLength() <= (1ULL << 32);
+}
+
+#define POOL_SLOT               (14u << 20)
+#define POOL_SLOTS_MAX          16
+static uint64_t gPoolBase;
+static uint32_t gPoolSlots;
+static volatile uint32_t gPoolUsed;
+static bool gPoolLooked;
+
+static int
+poolTake(uint64_t bytes, uint64_t * phys)
+{
+	if (!gPoolLooked) {
+		DTEntry chosen;
+		void const * base = NULL, * size = NULL;
+		unsigned int baseSize = 0, sizeSize = 0;
+
+		gPoolLooked = true;
+		if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+		    SecureDTGetProperty(chosen, "display-pool-base", &base, &baseSize) == kSuccess && baseSize == 8 &&
+		    SecureDTGetProperty(chosen, "display-pool-size", &size, &sizeSize) == kSuccess && sizeSize == 8) {
+			gPoolBase = *(const uint64_t *) base;
+			gPoolSlots = (uint32_t) (*(const uint64_t *) size / POOL_SLOT);
+			gPoolSlots = gPoolSlots > POOL_SLOTS_MAX ? POOL_SLOTS_MAX : gPoolSlots;
+		}
+		IOLog("MiniIOSurface: fb_scaler: display pool at %#llx, %u slots of %u MB\n", gPoolBase, gPoolSlots, POOL_SLOT >> 20);
+	}
+	if (bytes > POOL_SLOT || gPoolBase == 0) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < gPoolSlots; i++) {
+		uint32_t used = gPoolUsed;
+
+		if (!(used & (1u << i)) && OSCompareAndSwap(used, used | (1u << i), &gPoolUsed)) {
+			*phys = gPoolBase + (uint64_t) i * POOL_SLOT;
+			return (int) i;
+		}
+		if (!(gPoolUsed & (1u << i))) {
+			i--;                    /* (somebody else changed the bits: this slot again) */
+		}
+	}
+	return -1;
+}
+
+static void
+poolGive(int slot)
+{
+	if (slot >= 0) {
+		OSBitAndAtomic(~(1u << slot), &gPoolUsed);
+	}
+}
 
 void
 MiniIOSurfaceClearKept(void)
@@ -292,8 +360,13 @@ MiniIOSurface::free(void)
 		client->release();
 		client = NULL;
 	}
-	if (memory != NULL) {
-		surfaceMemoryBack(memory);
+	if (poolSlot >= 0) {
+		OSSafeReleaseNULL(poolMap);
+		OSSafeReleaseNULL(memory);
+		poolGive(poolSlot);
+		poolSlot = -1;
+	} else if (memory != NULL) {
+		surfaceMemoryBack(OSDynamicCast(IOBufferMemoryDescriptor, memory));
 		memory = NULL;
 	}
 	OSObject::free();
@@ -444,7 +517,7 @@ describeComponents(struct minisurf_plane * plane, uint32_t format)
  * Returned with one holder, and entered in the table.
  */
 static MiniIOSurface *
-surfaceCreate(OSDictionary * props, IOReturn * error)
+surfaceCreate(OSDictionary * props, IOReturn * error, uint64_t physAddr = 0)
 {
 	MiniIOSurface * s;
 	struct minisurf_result * info;
@@ -620,7 +693,9 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		s->release();
 		return NULL;
 	}
-	if (wrapped == NULL) {
+	if (wrapped == NULL && physAddr == 0) {
+		alloc = alignUp(alloc, (uint32_t) PAGE_SIZE);
+	} else if (physAddr != 0) {
 		alloc = alignUp(alloc, (uint32_t) PAGE_SIZE);
 	} else {
 		/* (the memory is as big as its owner says, and not a byte of ours is added to it) */
@@ -632,7 +707,30 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 
-	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	bool contiguous = gSurfaceContiguous && wrapped == NULL && physAddr == 0 && planeCount == 0 && bpe == 4 &&
+	    (uint64_t) width * height >= SURFACE_CONTIGUOUS_FROM;
+
+	s->poolSlot = -1;
+	if (contiguous) {
+		uint64_t phys = 0;
+		int slot = poolTake((uint64_t) PAGE_SIZE + alloc, &phys);
+		IOMemoryDescriptor * md = slot >= 0 ? IOMemoryDescriptor::withPhysicalAddress(phys, (IOByteCount) PAGE_SIZE + alloc,
+		    kIODirectionInOut) : NULL;
+		IOMemoryMap * map = md != NULL ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+
+		if (map != NULL) {
+			s->memory = md;
+			s->poolMap = map;
+			s->poolSlot = slot;
+			bzero((void *) map->getVirtualAddress(), (size_t) PAGE_SIZE + alloc);   /* (a new surface is all zeroes) */
+		} else {
+			OSSafeReleaseNULL(md);
+			poolGive(slot);
+		}
+	}
+	if (s->memory == NULL) {
+		s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + ((wrapped || physAddr != 0) ? 0 : alloc));
+	}
 	if (s->memory == NULL) {
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
@@ -640,10 +738,37 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		*error = kIOReturnNoMemory;
 		return NULL;
 	}
-	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+	s->kbase = s->poolMap != NULL ? (uint8_t *) s->poolMap->getVirtualAddress() :
+	    (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, s->memory)->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
-	if (wrapped != NULL) {
+	if (contiguous && surfaceContiguous(s->memory)) {
+		static uint32_t said;
+
+		s->phys = s->memory->getPhysicalSegment(PAGE_SIZE, NULL, kIOMemoryMapperNone);
+		if (said++ < 6) {
+			IOLog("MiniIOSurface: fb_scaler: %ux%u '%.4s' in one piece at %#llx (%u bytes)\n", width, height,
+			    (const char *) &format, s->phys, alloc);
+		}
+	}
+	if (physAddr != 0) {
+		s->clientTask = NULL;
+		s->clientAddress = physAddr;
+		s->client = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) physAddr, (IOByteCount) alloc, kIODirectionInOut);
+		IOReturn held = s->client != NULL ? s->client->prepare() : kIOReturnNoMemory;
+		if (held == kIOReturnSuccess) {
+			s->clientMap = s->client->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+		} else {
+			OSSafeReleaseNULL(s->client);
+		}
+		if (s->clientMap == NULL) {
+			IOLog("MiniIOSurface: cannot wrap physical %#llx (%u bytes)\n", physAddr, alloc);
+			s->release();
+			*error = kIOReturnVMError;
+			return NULL;
+		}
+		s->kpixels = (uint8_t *) s->clientMap->getVirtualAddress();
+	} else if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
 		IOReturn held = kIOReturnNoMemory;
@@ -863,6 +988,27 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
 	IOLockLock(gSurfaceLock);
 	surfaceUnhold(s);
 	IOLockUnlock(gSurfaceLock);
+}
+
+MiniIOSurface *
+MiniIOSurfaceCreateWithPhysical(uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat, uint64_t physAddr)
+{
+	OSDictionary * props = OSDictionary::withCapacity(5);
+	MiniIOSurface * s = NULL;
+	IOReturn error;
+
+	if (props == NULL || gSurfaceLock == NULL || physAddr == 0) {
+		OSSafeReleaseNULL(props);
+		return NULL;
+	}
+	OSNumber * n;
+	n = OSNumber::withNumber(width, 32); props->setObject("IOSurfaceWidth", n); n->release();
+	n = OSNumber::withNumber(height, 32); props->setObject("IOSurfaceHeight", n); n->release();
+	n = OSNumber::withNumber(bytesPerRow, 32); props->setObject("IOSurfaceBytesPerRow", n); n->release();
+	n = OSNumber::withNumber(pixelFormat, 32); props->setObject("IOSurfacePixelFormat", n); n->release();
+	s = surfaceCreate(props, &error, physAddr);
+	props->release();
+	return s;
 }
 
 MiniIOSurface *
@@ -1111,7 +1257,7 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 		fRefs = refs;
 		fRefCapacity = capacity;
 	}
-	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere);
+	map = surface->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | (surface->poolSlot >= 0 ? kIOMapWriteCombineCache : 0));
 	if (map == NULL) {
 		IOLog("MiniIOSurface: cannot map surface %u (%u bytes) into the client\n", surface->sid, surface->info.allocSize);
 		return NULL;
@@ -1121,7 +1267,8 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	ref->surface = surface;
 	ref->map = map;
 	if (surface->client != NULL && surface->clientTask != fTask) {
-		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
+		ref->pixelMap = surface->client->createMappingInTask(fTask, 0,
+		    kIOMapAnywhere | (surface->clientTask == NULL ? kIOMapWriteCombineCache : 0));
 	}
 	surfaceHold(surface);
 	return ref;

@@ -105,8 +105,11 @@ class MiniIOSurface : public OSObject
 public:
 	uint32_t                        sid;
 	uint32_t                        holders;        /* clients, send rights, kernel users */
-	IOBufferMemoryDescriptor *      memory;         /* one page of shared state, then the pixels */
+	IOMemoryDescriptor *            memory;         /* one page of shared state, then the pixels */
 	uint8_t *                       kbase;          /* the same, in the kernel */
+	IOMemoryMap *                   poolMap;        /* kernel mapping when from the below-4-GB display pool */
+	int32_t                         poolSlot;       /* slot index in the display pool, or -1 */
+	uint64_t                        phys;           /* physical address of the pixels when contiguous below 4 GB */
 	/*
 	 * ... unless the surface was made around memory its maker has already (IOSurfaceAddress):
 	 * then the pixels are that memory, held in place and seen from the kernel as well, and
@@ -174,6 +177,7 @@ void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
+MiniIOSurface * MiniIOSurfaceCreateWithPhysical(uint32_t width, uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat, uint64_t physAddr);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* The display's use of a surface, up (+1) and down (-1): what IOSurfaceIsInUse() reports to the one who draws into it. */
 void            MiniIOSurfaceUse(MiniIOSurface * surface, int delta);

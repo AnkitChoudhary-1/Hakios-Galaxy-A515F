@@ -989,7 +989,29 @@ apfs_free_mount(struct apfs_mount *am)
  * that has a root directory.
  */
 static int
-apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t container, int volume)
+parse_u64(const char *s, uint64_t *out)
+{
+	uint64_t val = 0;
+
+	if (*s < '0' || *s > '9') {
+		return EINVAL;
+	}
+	for (; *s >= '0' && *s <= '9'; s++) {
+		uint64_t digit = (uint64_t)(*s - '0');
+		if (val > (UINT64_MAX - digit) / 10) {
+			return EINVAL;
+		}
+		val = val * 10 + digit;
+	}
+	if (*s != '\0' && *s != ',') {
+		return EINVAL;
+	}
+	*out = val;
+	return 0;
+}
+
+static int
+apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t container, int volume, uint64_t start_block)
 {
 	struct apfs_mount *am;
 	struct apfs_devctx *dc;
@@ -1036,6 +1058,14 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 		uint32_t i;
 
 		error = (sb == NULL) ? ENOMEM : 0;
+		if (error == 0 && start_block != 0) {
+			if (start_block > UINT64_MAX / devblock ||
+			    (devsize != 0 && start_block * (uint64_t)devblock >= devsize)) {
+				error = EINVAL;
+			} else {
+				dc->dc_base = start_block * (uint64_t)devblock;
+			}
+		}
 		for (i = 0; error == 0; i++) {
 			uint32_t bs;
 			uint64_t bc;
@@ -1180,9 +1210,10 @@ apfs_mount_common(mount_t mp, vnode_t devvp, vfs_context_t ctx, uint32_t contain
 	sp->f_bused = (sp->f_blocks > avail_blocks) ? (sp->f_blocks - avail_blocks) : am->am_vol.alloc_count;
 	sp->f_files = am->am_vol.num_files + am->am_vol.num_dirs + 2000000;
 	sp->f_ffree = 1000000;
-	/* (several volumes of one device are told apart by which container and volume) */
+	/* (several volumes of one device are told apart by which container, offset, and volume) */
 	sp->f_fsid.val[0] = (int32_t)vnode_specrdev(devvp);
-	sp->f_fsid.val[1] = (int32_t)((vfs_typenum(mp) & 0xff) | (container << 8) | (am->am_vol.index << 20));
+	sp->f_fsid.val[1] = (int32_t)((vfs_typenum(mp) & 0xff) | (container << 8) | (am->am_vol.index << 20)) ^
+	    (int32_t)(start_block ^ (start_block >> 32));
 	strlcpy(sp->f_fstypename, "apfs", sizeof(sp->f_fstypename));
 
 	apfs_the_mount = am;
@@ -1211,7 +1242,7 @@ apfs_mountroot(mount_t mp, vnode_t devvp, vfs_context_t ctx)
 
 	(void)PE_parse_boot_argn("apfs_root_c", &c, sizeof(c));
 	(void)PE_parse_boot_argn("apfs_root_v", &v, sizeof(v));
-	return apfs_mount_common(mp, devvp, ctx, c, v);
+	return apfs_mount_common(mp, devvp, ctx, c, v, 0);
 }
 
 /*
@@ -1228,6 +1259,7 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 	size_t len = 0;
 	uint32_t container = 0;
 	int volume = -1;
+	uint64_t start_block = 0;
 	int error;
 
 	if (vfs_isupdate(mp)) {
@@ -1252,7 +1284,7 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 	} else {
 		error = copyinstr(data, path, MAXPATHLEN, &len);
 	}
-	/* "DEVICE[,c=N][,v=M]": the container (from 0) and the volume (by index) */
+	/* "DEVICE[,c=N][,v=M][,b=BLOCK]": container (from 0), volume (by index), start 4K-block offset */
 	if (error == 0) {
 		char *opt = strchr(path, ',');
 
@@ -1264,6 +1296,8 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 				container = (uint32_t)strtoul(opt + 3, NULL, 10);
 			} else if (strncmp(opt + 1, "v=", 2) == 0) {
 				volume = (int)strtoul(opt + 3, NULL, 10);
+			} else if (strncmp(opt + 1, "b=", 2) == 0) {
+				error = parse_u64(opt + 3, &start_block);
 			} else {
 				error = EINVAL;
 			}
@@ -1294,19 +1328,23 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 			 * The iocount from the lookup is kept for as long as the volume is
 			 * mounted; apfs_unmount() closes and drops it.
 			 */
-			error = apfs_mount_common(mp, vp, ctx, container, volume);
+			error = apfs_mount_common(mp, vp, ctx, container, volume, start_block);
 			if (error == 0) {
 				APFS_MP(mp)->am_owns_devvp = true;
 				APFS_MP(mp)->am_shares_devvp = shared;
 				/* what mount(8) and df show as where it came from */
-				if (vfs_statfs(mp)->f_mntfromname[0] == '\0' || container != 0 || volume >= 0) {
-					char opts[40] = "";
+				if (vfs_statfs(mp)->f_mntfromname[0] == '\0' || container != 0 || volume >= 0 || start_block != 0) {
+					char opts[64] = "";
 
 					if (container != 0) {
 						snprintf(opts, sizeof(opts), ",c=%u", container);
 					}
 					if (volume >= 0) {
 						snprintf(opts + strlen(opts), sizeof(opts) - strlen(opts), ",v=%d", volume);
+					}
+					if (start_block != 0) {
+						snprintf(opts + strlen(opts), sizeof(opts) - strlen(opts), ",b=%llu",
+						    (unsigned long long)start_block);
 					}
 					snprintf(vfs_statfs(mp)->f_mntfromname, MAXPATHLEN, "%s%s", path, opts);
 				}

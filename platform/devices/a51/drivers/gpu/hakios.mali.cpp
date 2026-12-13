@@ -562,12 +562,15 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (s == NULL) {
 		return kIOReturnNotFound;
 	}
-	if (s->client != NULL) {
+	if (s->client != NULL && s->clientTask != NULL) {
 		MiniIOSurfaceDrop(s);                   /* (memory of a program's own with a surface made around it: not whole pages) */
 		return kIOReturnUnsupported;
 	}
+	bool phys_backing = (s->client != NULL && s->clientTask == NULL);
+	IOMemoryDescriptor * backing = phys_backing ? s->client : s->memory;
+	uint64_t backing_off = phys_backing ? 0 : PAGE_SIZE;
 	size = round_page_64(s->info.allocSize);
-	memory = IOSubMemoryDescriptor::withSubRange(s->memory, PAGE_SIZE, size, kIODirectionInOut);
+	memory = IOSubMemoryDescriptor::withSubRange(backing, backing_off, size, kIODirectionInOut);
 	if (memory == NULL || size == 0 || size > MALI_BUFFER_MAX) {
 		OSSafeReleaseNULL(memory);
 		MiniIOSurfaceDrop(s);
@@ -599,7 +602,7 @@ HakiosMaliUserClient::surfaceBuffer(struct hakios_surface * request)
 	b = newHandle(&request->handle);
 	if (b != NULL && (b->address = hakios_mali_address(size, 64 << 10, false)) != 0 && enter(memory, b->address, size, true)) {
 		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
+		b->kernel = phys_backing ? NULL : (s->kbase + PAGE_SIZE);
 		b->surface = s;
 		b->size = size;
 		fBufferCount++;
@@ -819,7 +822,7 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 			if (b == NULL) {
 				continue;
 			}
-			if (b->surface != NULL && flush_surfaces) {
+			if (b->surface != NULL && b->kernel != NULL && flush_surfaces) {
 				uint32_t seed = b->surface->shared()->seed;
 
 				if (b->surface->shownClean) {
