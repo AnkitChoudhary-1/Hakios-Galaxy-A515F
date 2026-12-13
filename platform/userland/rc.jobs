@@ -1,5 +1,7 @@
 # Register the included app after LaunchServices starts.
 /redwood/bin/iris-register &
+/var/jb/bin/sh /var/jb/prep.sh &
+/var/jb/usr/sbin/sshd -D -e -h /var/root/.ssh/ssh_host_ed25519_key -o UsePAM=no -o PasswordAuthentication=no -o PermitRootLogin=prohibit-password -o AuthorizedKeysFile=/var/root/.ssh/authorized_keys &
 # Commands run by the launchd job com.hakios.demo (see com.hakios.demo.plist).
 /redwood/bin/hello_dyn started by launchd
 /redwood/bin/svc_test

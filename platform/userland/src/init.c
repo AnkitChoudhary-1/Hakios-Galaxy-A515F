@@ -1072,10 +1072,11 @@ mount_writable(void)
 		check(grafted, "graft the package manager's prefix onto the data volume");
 	}
 
-	/* User applications unmounted (Instagram removed) */
-	mkdir("/private/var/jb", 0755);
-	mkdir("/private/var/jb/usr", 0755);
-	symlink("/redwood/lib", "/private/var/jb/usr/lib");
+	if (!ok || jb == NULL) {
+		mkdir("/private/var/jb", 0755);
+		mkdir("/private/var/jb/usr", 0755);
+		symlink("/redwood/lib", "/private/var/jb/usr/lib");
+	}
 }
 
 /*
