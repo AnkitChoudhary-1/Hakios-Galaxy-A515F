@@ -31,8 +31,10 @@
  * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
  * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
@@ -42,6 +44,7 @@
 #include <sys/hakios.net.h>
 #include <sys/hakios.sta.h>
 #include <sys/sockio.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
@@ -199,7 +202,15 @@ static const char interface_name[16] = "en0";   /* (drivers/net/hakios.net.c mak
 
 static LCK_GRP_DECLARE(apple80211_lock_group, "hakios-apple80211");
 static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
-static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+/* IO80211 enumerates with synchronous SCAN_RESULT ioctls and stops on EIO. Separate
+ * readers can enumerate the same completed scan, including a second pass at EOF.
+ * Drop an abandoned pass after a quiet interval so it cannot hold a slot forever. */
+struct result_cursor {
+	uint64_t owner, expires, generation;
+	unsigned next;
+};
+static struct result_cursor result_cursors[16];
+static unsigned result_eof, result_empty, result_named, result_with_elements;
 static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
@@ -240,19 +251,38 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
-/* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
+/* The framework must receive whole information elements, even in a short scan-result buffer. */
+static unsigned
+scan_element_prefix(const uint8_t *elements, unsigned length, unsigned room)
+{
+	unsigned used = 0;
+	unsigned limit = length < room ? length : room;
+
+	while (used + 2 <= limit) {
+		unsigned end = used + 2 + elements[used + 1];
+		if (end > limit) {
+			break;
+		}
+		used = end;
+	}
+	return used;
+}
+
 static int
 give_network(const struct apple80211req *request, const struct hakios_sta_bss *bss)
 {
 	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
-	unsigned room = sizeof(result->elements);
+	size_t fixed = offsetof(struct apple80211_scan_result, elements);
+	unsigned room = request->req_len > fixed ? (unsigned)(request->req_len - fixed) : 0;
 	int error;
 
 	if (result == NULL) {
 		return ENOMEM;
 	}
-	if (request->req_len >= sizeof(*result) && copyin(request->req_data, result, offsetof(struct apple80211_scan_result,
-	    elements)) == 0 && result->elements_length < room) {
+	if (room > sizeof(result->elements)) {
+		room = sizeof(result->elements);
+	}
+	if (request->req_len >= fixed && copyin(request->req_data, result, fixed) == 0 && result->elements_length < room) {
 		room = result->elements_length;
 	}
 	bzero(result, sizeof(*result));
@@ -265,7 +295,7 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->ssid_length = bss->ssid_length;
 	memcpy(result->ssid, bss->ssid, bss->ssid_length);
 	result->age_ms = bss->age_ms;
-	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
+	result->elements_length = (uint16_t)scan_element_prefix(bss->elements, bss->elements_length, room);
 	memcpy(result->elements, bss->elements, result->elements_length);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
 	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
@@ -279,7 +309,52 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 		}
 	}
 	error = give(request, result, sizeof(*result));
+	if (error == 0 && request->req_type == 11 && request->req_data != USER_ADDR_NULL) {
+		lck_mtx_lock(&apple80211_lock);
+		result_named += result->ssid_length != 0;
+		result_with_elements += result->elements_length != 0;
+		lck_mtx_unlock(&apple80211_lock);
+	}
 	kfree_data(result, sizeof(*result));
+	return error;
+}
+
+static int
+next_network(struct hakios_sta_bss *bss)
+{
+	uint64_t owner = thread_tid(current_thread());
+	uint64_t now = mach_absolute_time();
+	struct result_cursor *cursor = NULL;
+	int error = 0;
+
+	lck_mtx_lock(&apple80211_lock);
+	for (unsigned i = 0; i < sizeof(result_cursors) / sizeof(result_cursors[0]); i++) {
+		struct result_cursor *entry = &result_cursors[i];
+		if (entry->owner == owner && entry->expires > now) {
+			cursor = entry;
+			break;
+		}
+		if (cursor == NULL && (entry->owner == 0 || entry->expires <= now)) {
+			cursor = entry;
+		}
+	}
+	if (cursor == NULL) {
+		error = EBUSY;
+	} else {
+		if (cursor->owner != owner || cursor->expires <= now) {
+			*cursor = (struct result_cursor){ .owner = owner };
+		}
+		if (hakios_sta_heard(cursor->next, &cursor->generation, bss)) {
+			cursor->next++;
+			clock_interval_to_deadline(10, NSEC_PER_SEC, &cursor->expires);
+		} else {
+			result_eof++;
+			result_empty += cursor->next == 0;
+			cursor->owner = 0;
+			error = EIO;
+		}
+	}
+	lck_mtx_unlock(&apple80211_lock);
 	return error;
 }
 
@@ -371,17 +446,14 @@ get(struct apple80211req *request)
 		return 0;
 	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
 		struct hakios_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
-		unsigned index;
-		bool there;
 
 		if (bss == NULL) {
 			return ENOMEM;
 		}
-		lck_mtx_lock(&apple80211_lock);
-		index = result_next++;
-		lck_mtx_unlock(&apple80211_lock);
-		there = hakios_sta_heard(index, bss);
-		error = there ? give_network(request, bss) : EIO;
+		error = next_network(bss);
+		if (error == 0) {
+			error = give_network(request, bss);
+		}
 		kfree_data(bss, sizeof(*bss));
 		return error;
 	}
@@ -436,10 +508,11 @@ get(struct apple80211req *request)
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
+	case 2: {                               /* how it was joined: open or WPA2 with a passphrase */
+		bool secured = state->phase == HAKIOS_STA_JOINED && (state->bss.capability & 0x10u) != 0;
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+		} answer = { .version = 1, .lower = 1, .upper = secured ? 8u : 0u };
 
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
@@ -496,9 +569,6 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
 		error = hakios_sta_ask_scan(what);
 	}
 out:
@@ -629,9 +699,6 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 		post(EVENT_POWER_CHANGED, NULL, 0);
 		break;
 	case HAKIOS_STA_SCAN_DONE:
-		lck_mtx_lock(&apple80211_lock);
-		result_next = 0;
-		lck_mtx_unlock(&apple80211_lock);
 		post(EVENT_SCAN_DONE, NULL, 0);
 		break;
 	case HAKIOS_STA_JOIN_DONE:
@@ -671,6 +738,30 @@ static struct {
 	int last_error;
 } kinds[96];
 static unsigned kind_count;
+
+static int
+wifi_client_diagnostic SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char lines[512];
+	size_t n;
+
+	lck_mtx_lock(&apple80211_lock);
+	n = snprintf(lines, sizeof(lines), "apple80211: eof=%u empty_passes=%u named=%u with_elements=%u association_result=%u\n",
+	    result_eof, result_empty, result_named, result_with_elements, join_result);
+	for (unsigned i = 0; i < kind_count; i++) {
+		const int32_t type = kinds[i].type;
+		if ((kinds[i].set && (type == 10 || type == 86 || type == 20)) || (!kinds[i].set && type == 11)) {
+			n += snprintf(lines + n, sizeof(lines) - n, "apple80211: %s requests=%u answered=%u last_errno=%d\n",
+			    type_name(type), kinds[i].times, kinds[i].answered, kinds[i].last_error);
+		}
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	return SYSCTL_OUT(req, lines, n + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, hakios_wifi_client, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, wifi_client_diagnostic, "A", "Apple80211 scan enumeration and association counters");
 
 static void
 note(const struct apple80211req *request, bool is_set, int error)

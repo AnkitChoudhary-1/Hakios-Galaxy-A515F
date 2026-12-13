@@ -47,6 +47,11 @@ struct hakios_net_link {
 	 * leaves it NULL.
 	 */
 	unsigned        (*poll)(void);
+	/*
+	 * Optional. Update the link driver's Ethernet station address on SIOCSIFLLADDR.
+	 * Returns 0 on success or an errno to refuse the change.
+	 */
+	int             (*set_address)(const uint8_t address[6]);
 };
 
 /* Make en<unit> on top of that link (the structure must stay). One link per unit, once: false if there is one already. */

@@ -17,6 +17,7 @@
  * another network -- as Darwin itself rejoins the networks it knows. If that other network cannot
  * be joined (a wrong passphrase), the standing one is joined again.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
@@ -52,18 +53,19 @@ static struct hakios_sta_join standing;        /* the network joined whenever th
 static struct hakios_sta_join fallback;        /* ... as it was before a join that has not come through yet */
 
 static struct hakios_sta_bss *heard;           /* by the last scan that came to an end */
+static struct hakios_sta_bss *heard_pending;   /* filled by the station thread before publishing a scan */
 static unsigned heard_count;
+static uint64_t heard_at;
 static struct hakios_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
 
 static void
-heard_one(const struct hakios_sta_bss *bss, __unused void *context)
+heard_one(const struct hakios_sta_bss *bss, void *context)
 {
-	/* (only the thread writes the list, and it reads the count without the lock) */
-	if (heard_count < HEARD_MOST) {
-		lck_mtx_lock(&sta_lock);
-		heard[heard_count++] = *bss;
-		lck_mtx_unlock(&sta_lock);
+	unsigned *count = context;
+
+	if (*count < HEARD_MOST) {
+		heard_pending[(*count)++] = *bss;
 	}
 }
 
@@ -143,10 +145,21 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
 			error = ops->scan(&scan);
-			lck_mtx_lock(&sta_lock);
-			heard_count = 0;
-			lck_mtx_unlock(&sta_lock);
-			ops->heard(heard_one, NULL);
+			if (error == 0) {
+				unsigned count = 0;
+
+				ops->heard(heard_one, &count);
+				lck_mtx_lock(&sta_lock);
+				if (!sta_recovering && sta_on) {
+					struct hakios_sta_bss *previous = heard;
+
+					heard = heard_pending;
+					heard_pending = previous;
+					heard_count = count;
+					heard_at = mach_absolute_time();
+				}
+				lck_mtx_unlock(&sta_lock);
+			}
 			hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, error);
 		}
 
@@ -178,7 +191,10 @@ hakios_sta_attach(const struct hakios_sta_ops *ops)
 	if (heard == NULL) {
 		heard = kalloc_data(HEARD_MOST * sizeof(*heard), Z_WAITOK | Z_ZERO);
 	}
-	if (heard == NULL) {
+	if (heard_pending == NULL) {
+		heard_pending = kalloc_data(HEARD_MOST * sizeof(*heard_pending), Z_WAITOK | Z_ZERO);
+	}
+	if (heard == NULL || heard_pending == NULL) {
 		hakios_wifi_tell("wifi: no memory for what a scan hears: nobody can ask the radio for a network\n");
 		return;
 	}
@@ -272,6 +288,7 @@ hakios_sta_ask_power(bool on)
 	asked_power_on = on;
 	if (!on) {
 		asked_scan = asked_join = asked_leave = false;
+		heard_count = 0;
 	}
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);
@@ -347,13 +364,19 @@ hakios_sta_ask_leave(void)
 }
 
 bool
-hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss)
+hakios_sta_heard(unsigned index, uint64_t *generation, struct hakios_sta_bss *bss)
 {
 	bool there;
 
 	lck_mtx_lock(&sta_lock);
-	if ((there = index < heard_count)) {
+	if ((there = index < heard_count && (index == 0 || *generation == heard_at))) {
+		uint64_t elapsed;
+
+		*generation = heard_at;
 		*bss = heard[index];
+		absolutetime_to_nanoseconds(mach_absolute_time() - heard_at, &elapsed);
+		uint64_t age = bss->age_ms + elapsed / NSEC_PER_MSEC;
+		bss->age_ms = age > UINT32_MAX ? UINT32_MAX : (uint32_t)age;
 	}
 	lck_mtx_unlock(&sta_lock);
 	return there;

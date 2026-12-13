@@ -41,6 +41,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/proc.h>
 
 #include "MiniIOSurface.h"
 
@@ -55,7 +56,7 @@ void hakios_mali_address_free(uint64_t start, uint64_t size);
 bool hakios_mali_map(uint64_t va, uint64_t phys, uint64_t size, bool noexec);
 void hakios_mali_mapped(uint64_t va, uint64_t size);
 void hakios_mali_unmap(uint64_t va, uint64_t size);
-uint32_t hakios_mali_submit(uint64_t jc, uint32_t requirements);
+uint32_t hakios_mali_submit(uint64_t jc, uint32_t requirements, bool windowServer);
 uint32_t hakios_mali_completed(void);
 uint32_t hakios_mali_submitted(void);
 bool hakios_mali_wait(uint32_t fence, uint64_t deadline);
@@ -349,7 +350,7 @@ selfTest(void)
 	__asm__ volatile ("dsb sy");
 
 	uint64_t began = mach_absolute_time(), ns, deadline;
-	uint32_t f1 = hakios_mali_submit(address, 0), f2 = hakios_mali_submit(address + 128, 0);
+	uint32_t f1 = hakios_mali_submit(address, 0, false), f2 = hakios_mali_submit(address + 128, 0, false);
 	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
 	bool done = hakios_mali_wait(f2, deadline);
 	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
@@ -428,6 +429,7 @@ class HakiosMaliUserClient : public IOUserClient
 	OSDeclareDefaultStructors(HakiosMaliUserClient);
 
 	task_t                  fTask;
+	bool                    fWindowServer;
 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
 	uint32_t                fNextBuffer;
 	uint32_t                fBufferCount;
@@ -463,6 +465,9 @@ HakiosMaliUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 
 		return false;
 	}
 	fTask = owningTask;
+	char name[32] = {};
+	proc_selfname(name, sizeof(name));
+	fWindowServer = strcmp(name, "backboardd") == 0;
 	return true;
 }
 
@@ -860,7 +865,7 @@ HakiosMaliUserClient::submit(struct drm_panfrost_submit * request)
 	 * A full queue is waited out here: Mesa does not try a refused submission again (panfrost_batch_submit failed: 16,
 	 * and that batch's drawing is lost). Room comes as chains end; five seconds at the most.
 	 */
-	for (int tries = 0; (fence = hakios_mali_submit(request->jc, request->requirements)) == 0 && tries < 50; tries++) {
+	for (int tries = 0; (fence = hakios_mali_submit(request->jc, request->requirements, fWindowServer)) == 0 && tries < 50; tries++) {
 		uint64_t deadline;
 
 		IOLockUnlock(gMaliLock);

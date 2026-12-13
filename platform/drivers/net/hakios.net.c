@@ -258,6 +258,27 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	case SIOCSIFMTU:
 		error = request->ifr_mtu > ETHERMTU || request->ifr_mtu < IF_MINMTU ? EINVAL : ifnet_set_mtu(ifp, request->ifr_mtu);
 		break;
+	case SIOCSIFLLADDR: {
+		uint8_t address[ETHER_ADDR_LEN];
+
+		if (request->ifr_addr.sa_len != ETHER_ADDR_LEN) {
+			error = EINVAL;
+			break;
+		}
+		memcpy(address, request->ifr_addr.sa_data, ETHER_ADDR_LEN);
+		if ((address[0] & 1) != 0 || (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) == 0) {
+			error = EINVAL;
+			break;
+		}
+		if (n->link->set_address != NULL) {
+			error = n->link->set_address(address);
+			if (error != 0) {
+				break;
+			}
+		}
+		error = ifnet_set_lladdr(ifp, address, ETHER_ADDR_LEN);
+		break;
+	}
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
 		break;                          /* the link hands us everything anyway */

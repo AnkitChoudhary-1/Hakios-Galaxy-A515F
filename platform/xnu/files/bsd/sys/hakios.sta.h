@@ -110,8 +110,8 @@ int      hakios_sta_ask_join_standing(const struct hakios_sta_join *what);
 int      hakios_sta_ask_leave(void);
 bool     hakios_sta_busy(void);                                        /* something asked for is not over yet */
 bool     hakios_sta_powered(void);
-/* the `index`th access point the last scan heard: true, or false when there are not that many */
-bool     hakios_sta_heard(unsigned index, struct hakios_sta_bss *bss);
+/* Reading index zero begins a pass. A newer published scan ends an older pass at its next read. */
+bool     hakios_sta_heard(unsigned index, uint64_t *generation, struct hakios_sta_bss *bss);
 void     hakios_sta_state(struct hakios_sta_state *state);
 unsigned hakios_sta_channels(struct hakios_sta_channel *channels, unsigned most);
 bool     hakios_sta_address(uint8_t *address);

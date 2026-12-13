@@ -80,6 +80,7 @@
 #include <sys/hakios.sta.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/random.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
@@ -621,25 +622,53 @@ hip_take(vm_offset_t mbox, int q, hip_taker_t take)
 
 /* Step 6's scan: what came back. */
 #define MLME_ADD_SCAN_REQ       0x2005
+#define MLME_DEL_SCAN_REQ       0x2006
 #define MLME_ADD_SCAN_CFM       0x2105
+#define MLME_DEL_SCAN_CFM       0x2106
 #define MLME_SCAN_IND           0x2300
 #define MLME_SCAN_DONE_IND      0x2301
 #define Q_TH_DAT                4
 #define SCAN_MAX                40
+#define SCAN_CACHE_MS           60000u
+#define SCAN_ID                 0x100
 
-static struct {
+struct a51_scan_entry {
 	uint8_t bssid[6];
-	char ssid[33];
+	uint8_t ssid[32];
+	uint8_t ssid_length;
 	uint16_t mhz;
 	int16_t rssi;
 	uint8_t secured;
-	uint8_t rsn[48];                /* the AP's RSN element, whole (id, length, body) */
-	uint8_t rsn_length;
+	uint8_t rsn[2 + UINT8_MAX];     /* the AP's RSN element, whole (id, length, body) */
+	uint16_t rsn_length;
 	uint16_t interval, capability;
 	uint64_t heard_ms;
 	uint16_t elements_length;
 	uint8_t elements[HAKIOS_STA_ELEMENTS_MOST];     /* the beacon's elements as received (for Darwin's Wi-Fi side) */
-} scan_seen[SCAN_MAX];
+};
+
+static struct a51_scan_entry scan_seen[SCAN_MAX];
+static struct a51_scan_entry scan_cache[SCAN_MAX];     /* station thread, after firmware completes */
+static uint32_t scan_cached;
+static LCK_MTX_DECLARE(scan_lock, &a51wifi_lck_grp);
+static unsigned scan_completed, scan_failures, scan_timeouts, scan_last_cached;
+static int scan_last_error;
+
+static int
+wifi_scan_diagnostic SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char line[160];
+
+	lck_mtx_lock(&scan_lock);
+	snprintf(line, sizeof(line), "a51wifi: scan completed=%u failed=%u timed_out=%u last_error=%d cached=%u\n",
+	    scan_completed, scan_failures, scan_timeouts, scan_last_error, scan_last_cached);
+	lck_mtx_unlock(&scan_lock);
+	return SYSCTL_OUT(req, line, strlen(line) + 1);
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, hakios_a51wifi_scan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, wifi_scan_diagnostic, "A", "A51 Wi-Fi scan diagnostics");
 
 static uint64_t
 now_ms(void)
@@ -650,7 +679,7 @@ now_ms(void)
 	return ns / 1000000;
 }
 static uint32_t scan_count, scan_frames, scan_other;
-static int scan_cfm = -1, scan_done;
+static int scan_cfm = -1, scan_done, scan_cancel_cfm;
 static char scan_ids[120];
 static char scan_debug[1300];
 
@@ -659,15 +688,15 @@ scan_take(const uint8_t *sig, uint32_t sig_length, const uint8_t *data, uint32_t
 {
 	uint16_t id = sig_length >= 2 ? (uint16_t)(sig[0] | sig[1] << 8) : 0;
 
-	if (id == MLME_ADD_SCAN_CFM && sig_length >= 14) {
+	if (id == MLME_ADD_SCAN_CFM && sig_length >= 16 && (sig[14] | sig[15] << 8) == SCAN_ID) {
 		scan_cfm = sig[12] | sig[13] << 8;
 		return;
 	}
-	if (id == MLME_SCAN_DONE_IND) {
+	if (id == MLME_SCAN_DONE_IND && sig_length >= 14 && (sig[12] | sig[13] << 8) == SCAN_ID) {
 		scan_done = 1;
 		return;
 	}
-	if (id != MLME_SCAN_IND || sig_length < 16) {
+	if (id != MLME_SCAN_IND || sig_length < 18 || (sig[16] | sig[17] << 8) != SCAN_ID) {
 		size_t n = strlen(scan_ids);
 		scan_other++;
 		if (n + 6 < sizeof(scan_ids)) {
@@ -717,18 +746,17 @@ scan_take(const uint8_t *sig, uint32_t sig_length, const uint8_t *data, uint32_t
 	scan_seen[i].elements_length = (uint16_t)(data_length - 36 < HAKIOS_STA_ELEMENTS_MOST ? data_length - 36 :
 	    HAKIOS_STA_ELEMENTS_MOST);
 	memcpy(scan_seen[i].elements, data + 36, scan_seen[i].elements_length);
+	scan_seen[i].rsn_length = 0;
+	static const uint8_t hidden_ssid[32];
 	for (uint32_t e = 36; e + 2 <= data_length && e + 2 + data[e + 1] <= data_length; e += 2 + data[e + 1]) {
-		if (data[e] == 0x30 && 2u + data[e + 1] <= sizeof(scan_seen[i].rsn)) {
-			scan_seen[i].rsn_length = (uint8_t)(2 + data[e + 1]);
+		if (data[e] == 0x30) {
+			scan_seen[i].rsn_length = (uint16_t)(2 + data[e + 1]);
 			memcpy(scan_seen[i].rsn, data + e, scan_seen[i].rsn_length);
 		}
-		if (data[e] == 0 && scan_seen[i].ssid[0] == 0) {
-			uint32_t n = data[e + 1] < 32 ? data[e + 1] : 32;
-			for (uint32_t k = 0; k < n; k++) {
-				uint8_t c = data[e + 2 + k];
-				scan_seen[i].ssid[k] = (c >= 0x20 && c < 0x7f) ? (char)c : '?';
-			}
-			scan_seen[i].ssid[n] = 0;
+		if (data[e] == 0 && scan_seen[i].ssid_length == 0 &&
+		    data[e + 1] <= sizeof(hidden_ssid) && memcmp(data + e + 2, hidden_ssid, data[e + 1]) != 0) {
+			scan_seen[i].ssid_length = data[e + 1];
+			memcpy(scan_seen[i].ssid, data + e + 2, scan_seen[i].ssid_length);
 		}
 	}
 }
@@ -810,10 +838,15 @@ wifi_step6(vm_offset_t mbox)
 		if (k + 120 > sizeof(wifi_dump)) {
 			break;
 		}
+		char ssid[33] = "";
+		for (uint8_t j = 0; j < scan_seen[i].ssid_length; j++) {
+			uint8_t octet = scan_seen[i].ssid[j];
+			ssid[j] = (octet >= 0x20 && octet < 0x7f) ? (char)octet : '?';
+		}
 		snprintf(wifi_dump + k, sizeof(wifi_dump) - k, "a51wifi: network %2u: %02x:%02x:%02x:%02x:%02x:%02x %4u MHz %4d dBm %s \"%s\"\n",
 		    i + 1, scan_seen[i].bssid[0], scan_seen[i].bssid[1], scan_seen[i].bssid[2], scan_seen[i].bssid[3],
 		    scan_seen[i].bssid[4], scan_seen[i].bssid[5], scan_seen[i].mhz, scan_seen[i].rssi,
-		    scan_seen[i].secured ? "secured" : "open   ", scan_seen[i].ssid[0] ? scan_seen[i].ssid : "(hidden)");
+		    scan_seen[i].secured ? "secured" : "open   ", ssid[0] ? ssid : "(hidden)");
 	}
 	if (scan_count == 0) {                          /* nothing read: the raw reports, to see why */
 		size_t k = strlen(wifi_dump);
@@ -853,7 +886,17 @@ void a51wpa_forget(void);
 #define DEBUG_WORD12_IND        0x8301
 #define DEBUG_GENERIC_IND       0x8302
 
-static const uint8_t station_address[6] = { 0x02, 0xa5, 0x1c, 0x00, 0x00, 0x01 };     /* locally administered */
+static uint8_t station_address[6] = { 0x02, 0xa5, 0x1c, 0x00, 0x00, 0x01 };     /* locally administered */
+static LCK_MTX_DECLARE(addr_lock, &a51wifi_lck_grp);
+static volatile bool svc_vif_lost;
+
+static void
+svc_station_address(uint8_t out[6])
+{
+	lck_mtx_lock(&addr_lock);
+	memcpy(out, station_address, 6);
+	lck_mtx_unlock(&addr_lock);
+}
 
 static volatile bool svc_on;                     /* a51wifi=8: the radio is Darwin's Wi-Fi (en0) */
 static void svc_input(const uint8_t *frame, uint32_t length, uint16_t descriptor);
@@ -912,7 +955,7 @@ send_eapol(const uint8_t *eapol, size_t length, bool m4)
 	sig[14] = 1;                                    /* FAPI_DATAUNITDESCRIPTOR_IEEE802_3_FRAME */
 	sig[16] = m4 ? 3 : 2;                           /* FAPI_MESSAGETYPE_EAPOL_KEY_M4 / _M123 */
 	memcpy(frame, link.bssid, 6);
-	memcpy(frame + 6, station_address, 6);
+	svc_station_address(frame + 6);
 	frame[12] = 0x88;
 	frame[13] = 0x8e;
 	memcpy(frame + 14, eapol, length);
@@ -1072,8 +1115,9 @@ link_progress(void)
 		uint8_t tk[16], gtk[32], rsc[8];
 		int gtk_id;
 		size_t gtk_length = a51wpa_keys(tk, gtk, &gtk_id, rsc);
+		static const uint8_t ccmp_suite[4] = {0x00, 0x0f, 0xac, 0x04};
 		/* both against the AP's address: "Sta Group Key will use the peer address" (cfg80211_ops.c slsi_add_key) */
-		send_key(0, 1, link.bssid, NULL, link.cipher_group, tk, 16);
+		send_key(0, 1, link.bssid, NULL, ccmp_suite, tk, 16);
 		send_key((uint16_t)gtk_id, 0, link.bssid, rsc, link.cipher_group, gtk, (uint32_t)gtk_length);
 		bzero(tk, sizeof(tk));
 		bzero(gtk, sizeof(gtk));
@@ -1151,12 +1195,31 @@ rsn_has(const uint8_t *rsn, uint32_t length, uint32_t *at, uint8_t type)
 	}
 	uint32_t count = rsn[*at] | rsn[*at + 1] << 8;
 	*at += 2;
-	for (uint32_t k = 0; k < count && *at + 4 <= length; k++, *at += 4) {
+	if (count > (length - *at) / 4) {
+		return false;
+	}
+	for (uint32_t k = 0; k < count; k++, *at += 4) {
 		if (rsn[*at] == 0x00 && rsn[*at + 1] == 0x0f && rsn[*at + 2] == 0xac && rsn[*at + 3] == type) {
 			found = true;
 		}
 	}
 	return found;
+}
+
+static bool
+a51_wpa2_ccmp(const uint8_t *rsn, uint32_t length)
+{
+	static const uint8_t group_ccmp[] = { 0x00, 0x0f, 0xac, 4 };
+	uint32_t at = 8;
+
+	if (length < 20 || rsn[0] != 0x30 || rsn[1] + 2u != length ||
+	    rsn[2] != 1 || rsn[3] != 0 || memcmp(rsn + 4, group_ccmp, sizeof(group_ccmp)) != 0) {
+		return false;
+	}
+	if (!rsn_has(rsn, length, &at, 4) || !rsn_has(rsn, length, &at, 2)) {
+		return false;
+	}
+	return at == length || (at + 2 <= length && !(rsn[at] & 0x40)); /* management frame protection required */
 }
 
 static void
@@ -1175,8 +1238,10 @@ wifi_step7(vm_offset_t mbox)
 	}
 	/* the network: the strongest with that SSID */
 	int best = -1;
+	uint32_t ssid_length = (uint32_t)strlen(ssid);
 	for (uint32_t i = 0; i < scan_count; i++) {
-		if (strcmp(scan_seen[i].ssid, ssid) == 0 && (best < 0 || scan_seen[i].rssi > scan_seen[best].rssi)) {
+		if (scan_seen[i].ssid_length == ssid_length && memcmp(scan_seen[i].ssid, ssid, ssid_length) == 0 &&
+		    (best < 0 || scan_seen[i].rssi > scan_seen[best].rssi)) {
 			best = (int)i;
 		}
 	}
@@ -1185,40 +1250,30 @@ wifi_step7(vm_offset_t mbox)
 		bzero(psk, sizeof(psk));
 		return;
 	}
-	/* its RSN element: version, group cipher, pairwise ciphers, AKMs, capabilities */
 	const uint8_t *ap = scan_seen[best].rsn;
-	uint32_t ap_length = scan_seen[best].rsn_length, at = 8;
-	if (ap_length < 8 + 2 + 4 + 2 + 4) {
-		wifi_said("step 7: the network has no RSN element (WPA1 or open): not handled; stopping");
+	if (!a51_wpa2_ccmp(ap, scan_seen[best].rsn_length)) {
+		wifi_said("step 7: the network does not offer supported WPA2-PSK/CCMP security");
 		bzero(psk, sizeof(psk));
 		return;
 	}
 	memcpy(link.cipher_group, ap + 4, 4);
-	bool ccmp = rsn_has(ap, ap_length, &at, 4), psk_akm = rsn_has(ap, ap_length, &at, 2);
-	uint16_t caps = at + 2 <= ap_length ? (uint16_t)(ap[at] | ap[at + 1] << 8) : 0;
-	bool group_ok = link.cipher_group[0] == 0x00 && link.cipher_group[1] == 0x0f && link.cipher_group[2] == 0xac &&
-	    link.cipher_group[3] == 4;
-	if (!ccmp || !psk_akm || !group_ok || (caps & 0x40)) {
-		wifi_said("step 7: the network wants what is not handled yet (CCMP pairwise %d, PSK %d, CCMP group %d, MFP "
-		    "required %d): stopping", ccmp, psk_akm, group_ok, (caps & 0x40) != 0);
-		bzero(psk, sizeof(psk));
-		return;
-	}
 	static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
 		                         0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
 
 	if (!have_pmk) {
-		a51wpa_pmk(psk, strlen(psk), (const uint8_t *)ssid, strlen(ssid), pmk);
+		a51wpa_pmk(psk, strlen(psk), (const uint8_t *)ssid, ssid_length, pmk);
 	}
 	bzero(psk, sizeof(psk));
 	read_random(snonce, sizeof(snonce));
 	memcpy(link.bssid, scan_seen[best].bssid, 6);
-	a51wpa_begin(pmk, link.bssid, station_address, snonce, rsn, sizeof(rsn));
+	uint8_t addr[6];
+	svc_station_address(addr);
+	a51wpa_begin(pmk, link.bssid, addr, snonce, rsn, sizeof(rsn));
 	bzero(pmk, sizeof(pmk));
 
 	/* MLME-CONNECT.req: vif 1, the BSSID, open system, the channel (MHz * 2); data: the SSID and RSN elements */
 	uint8_t sig[34], data[64];
-	uint32_t n = 0, ssid_length = (uint32_t)strlen(ssid);
+	uint32_t n = 0;
 	bzero(sig, sizeof(sig));
 	hdr(sig, MLME_CONNECT_REQ);
 	memcpy(sig + 12, link.bssid, 6);
@@ -1249,7 +1304,8 @@ wifi_step7(vm_offset_t mbox)
 			int gtk_id;
 			size_t gtk_length = a51wpa_keys(tk, gtk, &gtk_id, rsc);
 			/* both against the AP's address: "Sta Group Key will use the peer address" (cfg80211_ops.c slsi_add_key) */
-			send_key(0, 1, link.bssid, NULL, link.cipher_group, tk, 16);
+			static const uint8_t ccmp_suite[4] = {0x00, 0x0f, 0xac, 0x04};
+			send_key(0, 1, link.bssid, NULL, ccmp_suite, tk, 16);
 			send_key((uint16_t)gtk_id, 0, link.bssid, rsc, link.cipher_group, gtk, (uint32_t)gtk_length);
 			bzero(tk, sizeof(tk));
 			bzero(gtk, sizeof(gtk));
@@ -1516,7 +1572,7 @@ svc_input(const uint8_t *f, uint32_t n, uint16_t descriptor)
  */
 #define MLME_DEL_VIF_REQ        0x2008
 #define MLME_DEL_VIF_CFM        0x2108
-static bool svc_vif_up, svc_vif_lost;
+static bool svc_vif_up;
 static volatile int svc_vif_cfm;                /* the last ADD-VIF/DEL-VIF.cfm's result; -1: none yet */
 
 static int
@@ -1527,9 +1583,14 @@ svc_vif(bool add)
 	bzero(req, sizeof(req));
 	hdr(req, add ? MLME_ADD_VIF_REQ : MLME_DEL_VIF_REQ);
 	if (add) {
-		memcpy(req + 12, station_address, 6);
+		uint8_t addr[6];
+		lck_mtx_lock(&addr_lock);
+		memcpy(addr, station_address, 6);
+		svc_vif_lost = false;
+		lck_mtx_unlock(&addr_lock);
+		memcpy(req + 12, addr, 6);
 		req[18] = 2;                            /* FAPI_VIFTYPE_STATION */
-		memcpy(req + 20, station_address, 6);
+		memcpy(req + 20, addr, 6);
 	}
 	svc_vif_cfm = -1;
 	if (!svc_send(false, req, add ? 38 : 24, NULL, 0)) {
@@ -1579,7 +1640,73 @@ svc_op_channels(struct hakios_sta_channel *channels, unsigned most)
 	return n;
 }
 
-/* MLME-ADD-SCAN.req as step 6, over the channels asked for (all: none asked); with an SSID, an active scan for it. */
+/* Directed and background scans cover different channels. Age out the other results by time. */
+static void
+cache_completed_scan(void)
+{
+	uint64_t now = now_ms();
+	uint32_t fresh = 0;
+
+	for (uint32_t i = 0; i < scan_cached; i++) {
+		if (now - scan_cache[i].heard_ms <= SCAN_CACHE_MS) {
+			scan_cache[fresh++] = scan_cache[i];
+		}
+	}
+	scan_cached = fresh;
+	for (uint32_t i = 0; i < scan_count; i++) {
+		uint32_t j, oldest = 0;
+
+		for (j = 0; j < scan_cached; j++) {
+			if (memcmp(scan_cache[j].bssid, scan_seen[i].bssid, 6) == 0) {
+				break;
+			}
+			if (scan_cache[j].heard_ms < scan_cache[oldest].heard_ms) {
+				oldest = j;
+			}
+		}
+		if (j == scan_cached) {
+			if (scan_cached < SCAN_MAX) {
+				scan_cached++;
+			} else {
+				j = oldest;
+			}
+		}
+		scan_cache[j] = scan_seen[i];
+	}
+}
+
+static void
+svc_cancel_scan(void)
+{
+	uint8_t req[26] = {0};    /* FAPI header, vif, scan_id and three spare words */
+
+	req[0] = MLME_DEL_SCAN_REQ & 0xff;
+	req[1] = MLME_DEL_SCAN_REQ >> 8;
+	req[4] = FAPI_SENDER & 0xff;
+	req[5] = FAPI_SENDER >> 8;
+	req[12] = SCAN_ID & 0xff;
+	req[13] = SCAN_ID >> 8;
+	lck_mtx_lock(&scan_lock);
+	scan_cancel_cfm = -1;
+	lck_mtx_unlock(&scan_lock);
+	if (!svc_send(false, req, sizeof(req), NULL, 0)) {
+		svc_event("scan cancel could not be queued");
+		return;
+	}
+	int result = -1;
+	for (unsigned ms = 0; ms < 2000 && svc_on; ms += 20) {
+		lck_mtx_lock(&scan_lock);
+		result = scan_cancel_cfm;
+		lck_mtx_unlock(&scan_lock);
+		if (result >= 0) {
+			break;
+		}
+		IOSleep(20);
+	}
+	svc_event("scan cancel confirm %d", result);
+}
+
+/* Passive MLME-ADD-SCAN.req as step 6, over the requested channels. */
 static int
 svc_op_scan(const struct hakios_sta_scan *what)
 {
@@ -1587,23 +1714,20 @@ svc_op_scan(const struct hakios_sta_scan *what)
 	uint32_t n = 0;
 	/* always passive for now: an active scan wants the probe request's elements (rates, capabilities) that wpa_supplicant
 	 * hands Samsung's driver, and the first one tried, without them, was followed by a silent firmware */
-	bool active = false;
+	if (!svc_on || svc.phase == HAKIOS_STA_OFF) {
+		return ENETDOWN;
+	}
 
 	bzero(req, sizeof(req));
 	req[0] = MLME_ADD_SCAN_REQ & 0xff;
 	req[1] = MLME_ADD_SCAN_REQ >> 8;
 	req[4] = FAPI_SENDER & 0xff;
 	req[5] = FAPI_SENDER >> 8;
-	req[13] = 1;                                    /* scan id 0x100 */
+	req[12] = SCAN_ID & 0xff;
+	req[13] = SCAN_ID >> 8;
 	req[14] = 2;                                    /* full scan */
-	memcpy(req + 16, station_address, 6);
+	svc_station_address(req + 16);
 	req[22] = 0x04;                                 /* real-time reports */
-	if (active) {
-		data[n++] = 0;
-		data[n++] = (uint8_t)(what->ssid_length > 32 ? 32 : what->ssid_length);
-		memcpy(data + n, what->ssid, data[n - 1]);
-		n += data[n - 1];
-	}
 	static const uint8_t timing[] = { 0xdd, 0x11, 0x00, 0x16, 0x32, 0x01, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 	memcpy(data + n, timing, sizeof(timing));
 	n += sizeof(timing);
@@ -1625,7 +1749,7 @@ svc_op_scan(const struct hakios_sta_scan *what)
 			}
 			data[n++] = (uint8_t)((2 * mhz) & 0xff);
 			data[n++] = (uint8_t)((2 * mhz) >> 8);
-			data[n++] = active && !channel_radar(c[i]) ? 0x00 : 0x01;      /* FAPI_SCANPOLICY_PASSIVE */
+			data[n++] = 0x01;                         /* FAPI_SCANPOLICY_PASSIVE */
 		}
 	}
 	data[list + 1] = (uint8_t)(n - list - 2);
@@ -1633,58 +1757,88 @@ svc_op_scan(const struct hakios_sta_scan *what)
 		return EINVAL;                          /* none of the channels asked for */
 	}
 
+	if (svc_vif_lost && svc_vif_up) {
+		(void)svc_vif(false);
+	}
+	if (!svc_vif_up && svc_vif(true) != 0) {
+		return EIO;
+	}
+	lck_mtx_lock(&scan_lock);
 	scan_count = scan_frames = scan_other = 0;
 	scan_cfm = -1;
 	scan_done = 0;
 	svc.scanning = true;
+	lck_mtx_unlock(&scan_lock);
 	enum hakios_sta_phase was = svc.phase;
 	if (was == HAKIOS_STA_IDLE) {
 		svc.phase = HAKIOS_STA_SCANNING;
 	}
-	if (!svc_send(false, req, sizeof(req), data, n)) {
-		svc.scanning = false;
-		svc.phase = was;
-		return ENOBUFS;
-	}
-	for (int ms = 0; ms < 20000 && svc_on && !scan_done; ms += 20) {
-		if (scan_cfm > 0) {
-			break;
+	bool sent = svc_send(false, req, sizeof(req), data, n);
+	if (sent) {
+		for (int ms = 0; ms < 20000 && svc_on; ms += 20) {
+			lck_mtx_lock(&scan_lock);
+			bool finished = scan_cfm > 0 || (scan_cfm == 0 && scan_done);
+			lck_mtx_unlock(&scan_lock);
+			if (finished) {
+				break;
+			}
+			IOSleep(20);
 		}
-		IOSleep(20);
 	}
+	lck_mtx_lock(&scan_lock);
 	svc.scanning = false;
+	int cfm = scan_cfm, done = scan_done;
+	lck_mtx_unlock(&scan_lock);
 	if (svc.phase == HAKIOS_STA_SCANNING) {
 		svc.phase = was;
 	}
-	svc_event("scan: %s, %u reports, %u networks", scan_cfm > 0 ? "refused" : scan_done ? "done" : "not done in 20 s",
-	    scan_frames, scan_count);
-	return !svc_on ? EIO : scan_cfm > 0 ? EIO : 0;
+	int error = !svc_on || cfm > 0 ? EIO : !sent ? ENOBUFS : cfm != 0 || !done ? ETIMEDOUT : 0;
+	if (error == 0) {
+		cache_completed_scan();
+	} else if (error == ETIMEDOUT) {
+		svc_cancel_scan();
+	}
+	lck_mtx_lock(&scan_lock);
+	scan_completed += error == 0;
+	scan_failures += error != 0;
+	scan_timeouts += error == ETIMEDOUT;
+	scan_last_error = error;
+	scan_last_cached = scan_cached;
+	lck_mtx_unlock(&scan_lock);
+	svc_event("scan: error %d, confirm %d, done %d, %u reports, %u new, %u cached",
+	    error, cfm, done, scan_frames, scan_count, scan_cached);
+	return error;
 }
 
 static void
 fill_bss(struct hakios_sta_bss *bss, uint32_t i)
 {
+	const struct a51_scan_entry *entry = &scan_cache[i];
+
 	bzero(bss, sizeof(*bss));
-	memcpy(bss->bssid, scan_seen[i].bssid, 6);
-	bss->ssid_length = (uint8_t)strlen(scan_seen[i].ssid);
-	memcpy(bss->ssid, scan_seen[i].ssid, bss->ssid_length);
-	bss->frequency = scan_seen[i].mhz;
-	bss->rssi = scan_seen[i].rssi;
-	bss->beacon_interval = scan_seen[i].interval;
-	bss->capability = scan_seen[i].capability;
-	bss->age_ms = (uint32_t)(now_ms() - scan_seen[i].heard_ms);
-	bss->elements_length = scan_seen[i].elements_length;
-	memcpy(bss->elements, scan_seen[i].elements, bss->elements_length);
+	memcpy(bss->bssid, entry->bssid, 6);
+	bss->ssid_length = entry->ssid_length;
+	memcpy(bss->ssid, entry->ssid, bss->ssid_length);
+	bss->frequency = entry->mhz;
+	bss->rssi = entry->rssi;
+	bss->beacon_interval = entry->interval;
+	bss->capability = entry->capability;
+	bss->age_ms = (uint32_t)(now_ms() - entry->heard_ms);
+	bss->elements_length = entry->elements_length;
+	memcpy(bss->elements, entry->elements, bss->elements_length);
 }
 
 static void
 svc_op_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
 {
 	static struct hakios_sta_bss bss;
+	uint64_t now = now_ms();
 
-	for (uint32_t i = 0; i < scan_count; i++) {
-		fill_bss(&bss, i);
-		each(&bss, context);
+	for (uint32_t i = 0; i < scan_cached; i++) {
+		if (now - scan_cache[i].heard_ms <= SCAN_CACHE_MS) {
+			fill_bss(&bss, i);
+			each(&bss, context);
+		}
 	}
 }
 
@@ -1718,7 +1872,7 @@ svc_op_leave(void)
 	return 0;
 }
 
-static int svc_join_one(const struct hakios_sta_join *what, uint8_t *tried);
+static int svc_join_one(const struct hakios_sta_join *what, uint8_t *tried, bool rescan);
 
 static int
 svc_op_join(const struct hakios_sta_join *what)
@@ -1733,22 +1887,29 @@ svc_op_join(const struct hakios_sta_join *what)
 	static uint8_t tried[SCAN_MAX];
 	bzero(tried, sizeof(tried));
 	for (int attempt = 0; attempt < 3; attempt++) {
-		error = svc_join_one(what, tried);
+		int result = svc_join_one(what, tried, attempt == 0);
+		if (attempt != 0 && result == ENOENT) {
+			break;
+		}
+		error = result;
 		if (error != ECONNREFUSED) {
 			break;
 		}
 	}
+	svc.last_error = error;
 	return error;
 }
 
 static int
-svc_join_one(const struct hakios_sta_join *what, uint8_t *tried)
+svc_join_one(const struct hakios_sta_join *what, uint8_t *tried, bool rescan)
 {
 	if (!svc_on) { return EIO; }
 	static const uint8_t zero[6];
 	uint8_t pmk[32], snonce[32];
 	int best = -1;
-	for (int pass = 0; pass < 2 && best < 0; pass++) {
+	bool open = what->security == HAKIOS_STA_OPEN;
+	bool unsupported = false;
+	for (int pass = 0; pass <= rescan && best < 0; pass++) {
 		if (pass == 1) {
 			struct hakios_sta_scan scan;
 			bzero(&scan, sizeof(scan));
@@ -1756,20 +1917,31 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried)
 			scan.ssid_length = what->ssid_length;
 			(void)svc_op_scan(&scan);
 		}
-		for (uint32_t i = 0; i < scan_count; i++) {
-			int score = scan_seen[i].rssi + (scan_seen[i].mhz > 5000 ? 15 : 0);
-			int best_score = best < 0 ? 0 : scan_seen[best].rssi + (scan_seen[best].mhz > 5000 ? 15 : 0);
-			if (!tried[i] && strlen(scan_seen[i].ssid) == what->ssid_length &&
-			    memcmp(scan_seen[i].ssid, what->ssid, what->ssid_length) == 0 &&
-			    (memcmp(what->bssid, zero, 6) == 0 || memcmp(what->bssid, scan_seen[i].bssid, 6) == 0) &&
-			    (best < 0 || score > best_score)) {
+		uint64_t now = now_ms();
+		for (uint32_t i = 0; i < scan_cached; i++) {
+			const struct a51_scan_entry *entry = &scan_cache[i];
+			if (tried[i] || now - entry->heard_ms > SCAN_CACHE_MS || entry->ssid_length != what->ssid_length ||
+			    memcmp(entry->ssid, what->ssid, what->ssid_length) != 0 ||
+			    (memcmp(what->bssid, zero, 6) != 0 && memcmp(what->bssid, entry->bssid, 6) != 0)) {
+				continue;
+			}
+			if (open ? entry->secured : !a51_wpa2_ccmp(entry->rsn, entry->rsn_length)) {
+				unsupported = true;
+				continue;
+			}
+			int score = entry->rssi + (entry->mhz > 5000 ? 15 : 0);
+			int best_score = best < 0 ? 0 : scan_cache[best].rssi + (scan_cache[best].mhz > 5000 ? 15 : 0);
+			if (best < 0 || score > best_score) {
 				best = (int)i;
 			}
 		}
 	}
 	if (best < 0) {
-		svc_event("join: the network is not in the scan (%u heard, or every one tried)", scan_count);
-		svc.last_error = ENOENT;
+		if (unsupported && rescan) {
+			svc_event("join: no matching access point offers the requested open or WPA2-PSK/CCMP security");
+			return ENOTSUP;
+		}
+		svc_event("join: no matching untried access point (%u cached networks)", scan_cached);
 		return ENOENT;
 	}
 	tried[best] = 1;
@@ -1778,33 +1950,21 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried)
 	link.mbox = svc_mbox;
 	link.connect_cfm = link.connect_ind = -1;
 	link_m4_at = 0;
-	memcpy(link.bssid, scan_seen[best].bssid, 6);
-	link.open = what->security == HAKIOS_STA_OPEN;
+	memcpy(link.bssid, scan_cache[best].bssid, 6);
+	link.open = open;
 	static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
 		                         0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
 	if (!link.open) {
-		const uint8_t *ap = scan_seen[best].rsn;
-		uint32_t ap_length = scan_seen[best].rsn_length, at = 8;
-		if (ap_length < 18) {
-			svc.last_error = ENOTSUP;
-			return ENOTSUP;
-		}
-		memcpy(link.cipher_group, ap + 4, 4);
-		bool ccmp = rsn_has(ap, ap_length, &at, 4), psk_akm = rsn_has(ap, ap_length, &at, 2);
-		uint16_t caps = at + 2 <= ap_length ? (uint16_t)(ap[at] | ap[at + 1] << 8) : 0;
-		if (!ccmp || !psk_akm || link.cipher_group[3] != 4 || (caps & 0x40)) {
-			printf("a51wifi: join: the network wants what is not handled (CCMP %d, PSK %d, group cipher %u, MFP required %d)\n",
-			    ccmp, psk_akm, link.cipher_group[3], (caps & 0x40) != 0);
-			svc.last_error = ENOTSUP;
-			return ENOTSUP;
-		}
+		memcpy(link.cipher_group, scan_cache[best].rsn + 4, 4);
 		if (what->passphrase_length > 0) {
 			a51wpa_pmk((const char *)what->passphrase, what->passphrase_length, what->ssid, what->ssid_length, pmk);
 		} else {
 			memcpy(pmk, what->pmk, 32);
 		}
 		read_random(snonce, sizeof(snonce));
-		a51wpa_begin(pmk, link.bssid, station_address, snonce, rsn, sizeof(rsn));
+		uint8_t addr[6];
+		svc_station_address(addr);
+		a51wpa_begin(pmk, link.bssid, addr, snonce, rsn, sizeof(rsn));
 		bzero(pmk, sizeof(pmk));
 	}
 	fill_bss(&svc.bss, (uint32_t)best);
@@ -1826,8 +1986,8 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried)
 	bzero(sig, sizeof(sig));
 	hdr(sig, MLME_CONNECT_REQ);
 	memcpy(sig + 12, link.bssid, 6);
-	sig[20] = (uint8_t)((scan_seen[best].mhz * 2) & 0xff);
-	sig[21] = (uint8_t)((scan_seen[best].mhz * 2) >> 8);
+	sig[20] = (uint8_t)((scan_cache[best].mhz * 2) & 0xff);
+	sig[21] = (uint8_t)((scan_cache[best].mhz * 2) >> 8);
 	data[n++] = 0;
 	data[n++] = what->ssid_length;
 	memcpy(data + n, what->ssid, what->ssid_length);
@@ -1836,7 +1996,7 @@ svc_join_one(const struct hakios_sta_join *what, uint8_t *tried)
 		memcpy(data + n, rsn, sizeof(rsn));
 		n += sizeof(rsn);
 	}
-	svc_event("join: MLME-CONNECT.req at %u MHz (%d dBm), %s", scan_seen[best].mhz, scan_seen[best].rssi,
+	svc_event("join: MLME-CONNECT.req at %u MHz (%d dBm), %s", scan_cache[best].mhz, scan_cache[best].rssi,
 	    link.open ? "open" : "WPA2");
 	link_send(sig, sizeof(sig), data, n);
 
@@ -1886,6 +2046,7 @@ svc_op_power(bool on)
 {
 	if (!on) {
 		(void)svc_op_leave();
+		scan_cached = 0;
 		svc.phase = HAKIOS_STA_OFF;
 	} else if (svc.phase == HAKIOS_STA_OFF) {
 		svc.phase = HAKIOS_STA_IDLE;
@@ -1917,11 +2078,32 @@ static struct hakios_net_link svc_link = {
 	.transmit = svc_transmit,
 };
 
+static int
+svc_set_address(const uint8_t address[6])
+{
+	bool changed;
+
+	lck_mtx_lock(&addr_lock);
+	changed = memcmp(station_address, address, 6) != 0;
+	memcpy(station_address, address, 6);
+	memcpy(svc_link.address, address, 6);
+	memcpy(svc_ops.address, address, 6);
+	if (changed) {
+		svc_vif_lost = true;
+	}
+	lck_mtx_unlock(&addr_lock);
+	if (changed) {
+		svc_event("station MAC updated for private/link address");
+	}
+	return 0;
+}
+
 /* en0, its link down: as early as can be (Darwin's Wi-Fi side looks for the interface once, when it starts) */
 static void
 svc_attach_interface(void)
 {
-	memcpy(svc_link.address, station_address, 6);
+	svc_link.set_address = svc_set_address;
+	svc_station_address(svc_link.address);
 	if (!hakios_net_attach(&svc_link)) {
 		printf("a51wifi: EN0 HAS A LINK ALREADY: the radio is not Darwin's Wi-Fi\n");
 	}
@@ -1932,11 +2114,34 @@ svc_take(const uint8_t *sig, uint32_t sig_length, const uint8_t *data, uint32_t 
 {
 	uint16_t id = sig_length >= 2 ? (uint16_t)(sig[0] | sig[1] << 8) : 0;
 
-	if (id == MLME_ADD_SCAN_CFM || id == MLME_SCAN_IND || id == MLME_SCAN_DONE_IND) {
-		scan_take(sig, sig_length, data, data_length);
+	if (id == MLME_DEL_SCAN_CFM && sig_length >= 16 && (sig[14] | sig[15] << 8) == SCAN_ID) {
+		lck_mtx_lock(&scan_lock);
+		scan_cancel_cfm = sig[12] | sig[13] << 8;
+		lck_mtx_unlock(&scan_lock);
 		return;
 	}
-	if (id == MA_UNITDATA_CFM || id == MLME_DISCONNECT_CFM || id == 0x2316 /* event log */) {
+	if (id == MLME_ADD_SCAN_CFM || id == MLME_SCAN_IND || id == MLME_SCAN_DONE_IND) {
+		lck_mtx_lock(&scan_lock);
+		if (svc.scanning) {
+			scan_take(sig, sig_length, data, data_length);
+		}
+		lck_mtx_unlock(&scan_lock);
+		return;
+	}
+	if (id == MA_UNITDATA_CFM) {
+		uint16_t tx_status = sig_length >= 14 ? (uint16_t)(sig[12] | ((uint16_t)sig[13] << 8)) : 0xffffu;
+		if (tx_status != 0) {
+			static uint32_t tx_err_logs = 0;
+			if (tx_err_logs++ < 16) {
+				printf("a51wifi: MA_UNITDATA_CFM tx_status=0x%04x host_tag=%u len=%u\n",
+				    tx_status,
+				    sig_length >= 16 ? (unsigned)(sig[14] | ((uint16_t)sig[15] << 8)) : 0u,
+				    sig_length);
+			}
+		}
+		return;
+	}
+	if (id == MLME_DISCONNECT_CFM || id == 0x2316 /* event log */) {
 		return;
 	}
 	if (id == MLME_ADD_VIF_CFM || id == MLME_DEL_VIF_CFM) {
@@ -2107,6 +2312,7 @@ svc_run(vm_offset_t mbox)
 	ctl_next = dat_next = 0;
 	svc.dat_busy = 0;
 	scan_count = 0;
+	scan_cached = 0;
 	svc_vif_lost = false;
 	wifi_transport_fault = false;
 	bzero(ctl_used, sizeof(ctl_used));
@@ -2122,7 +2328,7 @@ svc_run(vm_offset_t mbox)
 	svc.phase = HAKIOS_STA_IDLE;
 	svc_vif_up = true;                              /* step 5's */
 	svc_on = true;
-	memcpy(svc_ops.address, station_address, 6);
+	svc_station_address(svc_ops.address);
 	if (!svc_attached) {
 		hakios_sta_attach(&svc_ops);
 		svc_attached = true;

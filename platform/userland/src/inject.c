@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -57,20 +58,51 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 
 static uintptr_t slide;
 
+#define BB_LOG_PATH "/private/var/mobile/Library/Logs/hakios-backboardd.log"
+#define BB_LOG_CAP  65536u
+static size_t bb_log_bytes;
+static pthread_mutex_t bb_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+bb_log_write(const char *buf, size_t n)
+{
+	const char *prog = getprogname();
+	if (prog == NULL || strcmp(prog, "backboardd") != 0 || n == 0) {
+		return;
+	}
+	pthread_mutex_lock(&bb_log_lock);
+	if (bb_log_bytes < BB_LOG_CAP) {
+		size_t room = BB_LOG_CAP - bb_log_bytes;
+		size_t take = n < room ? n : room;
+		mkdir("/private/var/mobile/Library/Logs", 0775);
+		int fd = open(BB_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+		if (fd >= 0) {
+			ssize_t wrote = write(fd, buf, take);
+			if (wrote > 0) bb_log_bytes += (size_t)wrote;
+			close(fd);
+		}
+	}
+	pthread_mutex_unlock(&bb_log_lock);
+}
+
 static void
 say(const char *format, ...)
 {
-	char line[256];
+	char line[512];
 	va_list ap;
 	int n;
 
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
+	if (n < 0) {
+		return;
+	}
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
+	bb_log_write(line, (size_t)n);
 }
 
 /* Replace one entry of a virtual table (unslid address `slot`) that must now hold `expected`. */
@@ -1046,6 +1078,7 @@ opengl_es(void)
 	int wanted = -1, told = 0;
 
 	if (access(HAKIOS_GL, R_OK) != 0) {
+		say("hakios: opengl_es: %s missing\n", HAKIOS_GL);
 		return;                                 /* (an image built without it) */
 	}
 	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
@@ -1058,17 +1091,16 @@ opengl_es(void)
 			}
 		}
 	}
+	io_service_t svc_gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+	io_service_t svc_mali = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
+	say("hakios: opengl_es: gl_bootarg_told=%d wanted=%d HakiosGPU=%u HakiosMali=%u\n",
+	    told, wanted, (unsigned)svc_gpu, (unsigned)svc_mali);
 	if (wanted < 0) {
-		gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
-		if (gpu == 0) {
-			/* the Galaxy A51's Mali (devices/a51: a51gpu=8 a51gpu_keep=1), which Mesa's Panfrost draws with */
-			gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
-		}
+		gpu = svc_gpu ? svc_gpu : svc_mali;
 		wanted = gpu != 0;
-		if (gpu != 0) {
-			IOObjectRelease(gpu);
-		}
 	}
+	if (svc_gpu != 0) IOObjectRelease(svc_gpu);
+	if (svc_mali != 0) IOObjectRelease(svc_mali);
 	if (!wanted) {
 		say("hakios: %s: CoreAnimation keeps its software renderer\n", told ? "gl=0" : "no GPU to draw with");
 		return;
@@ -1078,6 +1110,7 @@ opengl_es(void)
 		return;
 	}
 	gl_loaded = 1;
+	say("hakios: opengl_es: loaded %s cleanly\n", HAKIOS_GL);
 	gl_function_values = (void (*)(void *, unsigned, unsigned, size_t, size_t, const float *))dlsym(library,
 	    "hakios_gl_function_values");
 	gl_function_refused = (void (*)(unsigned))dlsym(library, "hakios_gl_function_refused");

@@ -1088,6 +1088,8 @@ mount_writable(void)
  * out leaves what the skeleton made, and the boot goes on either way -- so a bad store cannot
  * keep the phone from starting.
  */
+static int count_entries(const char *path);
+
 static void
 restore_var(void)
 {
@@ -1112,6 +1114,26 @@ restore_var(void)
 	if (pid < 0 || wait4(pid, &status, 0, NULL) != pid || !WIFEXITED(status)) {
 		printf("  var_store did not run\n");
 	}
+	/* Clear stale empty CollectionsPoster bundle once so PosterBoard recreates the live 7400 wallpaper cleanly. */
+	if (count_entries("/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/Extensions/"
+	    "com.apple.WallpaperKit.CollectionsPoster/configurations/A020C305-A2A5-4D5C-9491-ECA85117C781/"
+	    "versions/2/contents/41F6A8FE-C874-40D7-8708-BFE728AEDF65.wallpaper") == 0) {
+		static const char *const stale_poster_dirs[] = {
+			"/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore",
+			"/private/var/containers/Data/System/5457D1AB-E7A5-4BBC-AF22-13F62567AE8A/Library/Caches/com.apple.PaperBoardUI",
+			"/private/var/mobile/Library/Caches/com.apple.PosterBoard",
+			"/private/var/mobile/Library/Caches/com.apple.springboard/MappedImageCache/MTMappedImageCache",
+		};
+		printf("  resetting stale black PosterBoard/CollectionsPoster store\n");
+		for (size_t i = 0; i < sizeof(stale_poster_dirs) / sizeof(stale_poster_dirs[0]); i++) {
+			empty_tree(stale_poster_dirs[i], 0);
+			rmdir(stale_poster_dirs[i]);
+		}
+		mkdir("/private/var/mobile/Library/Caches/com.apple.PosterBoard", 0755);
+		chown("/private/var/mobile/Library/Caches/com.apple.PosterBoard", 501, 501);
+	}
+	unlink("/private/var/mobile/Library/Logs/hakios-backboardd.log");
+	unlink("/private/var/mobile/Library/Logs/hakios-springboard.log");
 }
 
 static int

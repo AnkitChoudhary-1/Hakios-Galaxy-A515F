@@ -59,6 +59,33 @@
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
 
+#define SB_LOG_PATH "/private/var/mobile/Library/Logs/hakios-springboard.log"
+#define SB_LOG_CAP  65536u
+static size_t sb_log_bytes;
+static pthread_mutex_t sb_log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+sb_log_write(const char *buf, size_t n)
+{
+	const char *prog = getprogname();
+	if (prog == NULL || strcmp(prog, "SpringBoard") != 0 || n == 0) {
+		return;
+	}
+	pthread_mutex_lock(&sb_log_lock);
+	if (sb_log_bytes < SB_LOG_CAP) {
+		size_t room = SB_LOG_CAP - sb_log_bytes;
+		size_t take = n < room ? n : room;
+		mkdir("/private/var/mobile/Library/Logs", 0775);
+		int fd = open(SB_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+		if (fd >= 0) {
+			ssize_t wrote = write(fd, buf, take);
+			if (wrote > 0) sb_log_bytes += (size_t)wrote;
+			close(fd);
+		}
+	}
+	pthread_mutex_unlock(&sb_log_lock);
+}
+
 static void
 say(const char *format, ...)
 {
@@ -69,10 +96,12 @@ say(const char *format, ...)
 	va_start(ap, format);
 	n = vsnprintf(line, sizeof(line), format, ap);
 	va_end(ap);
+	if (n < 0) return;
 	if (n > (int)sizeof(line) - 1) {
 		n = sizeof(line) - 1;
 	}
 	write(say_fd, line, (size_t)n);
+	sb_log_write(line, (size_t)n);
 }
 
 /*
@@ -652,11 +681,22 @@ static void my_slider_setValue(id self, SEL sel, float val)
 
 /* OLED Software Dimmer for Control Center Brightness Slider */
 static id s_dimmer_window = nil;
+static float s_last_dimmer_b = -1.0f;
 
 static void update_oled_dimmer(float b)
 {
 	if (b < 0.05f) b = 0.05f;
 	if (b > 1.0f) b = 1.0f;
+	if (s_last_dimmer_b >= 0.0f && fabsf(b - s_last_dimmer_b) < 0.002f) {
+		return;
+	}
+	s_last_dimmer_b = b;
+	if (b >= 0.99f) {
+		if (s_dimmer_window != nil) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(s_dimmer_window, sel_registerName("setHidden:"), YES);
+		}
+		return;
+	}
 	Class winCls = objc_getClass("UIWindow");
 	if (!winCls) return;
 	if (s_dimmer_window == nil) {
@@ -668,7 +708,7 @@ static void update_oled_dimmer(float b)
 		if (s_dimmer_window) {
 			((void (*)(id, SEL, double))objc_msgSend)(s_dimmer_window, sel_registerName("setWindowLevel:"), 999999.0);
 			((void (*)(id, SEL, BOOL))objc_msgSend)(s_dimmer_window, sel_registerName("setUserInteractionEnabled:"), NO);
-			((void (*)(id, SEL, BOOL))objc_msgSend)(s_dimmer_window, sel_registerName("setHidden:"), NO);
+			((void (*)(id, SEL, BOOL))objc_msgSend)(s_dimmer_window, sel_registerName("setOpaque:"), NO);
 		}
 	}
 	if (s_dimmer_window) {
@@ -678,6 +718,7 @@ static void update_oled_dimmer(float b)
 		if (alpha > 0.85) alpha = 0.85;
 		id color = ((id (*)(Class, SEL, double, double))objc_msgSend)(colCls, sel_registerName("colorWithWhite:alpha:"), 0.0, alpha);
 		((void (*)(id, SEL, id))objc_msgSend)(s_dimmer_window, sel_registerName("setBackgroundColor:"), color);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(s_dimmer_window, sel_registerName("setHidden:"), NO);
 	}
 }
 
@@ -801,9 +842,9 @@ battery_post_notifications(void)
 		((void (*)(id, SEL, id, id))objc_msgSend)(center, post,
 		    (id)CFSTR("UIDeviceBatteryStateDidChangeNotification"), device);
 	}
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-		battery_post_notifications();
-		/* Listen for Control Center brightness changes and sync OLED dimmer */
+	static int brightness_obs_added;
+	if (!brightness_obs_added) {
+		brightness_obs_added = 1;
 		Class screenCls = objc_getClass("UIScreen");
 		id mainScreen = screenCls ? ((id (*)(Class, SEL))objc_msgSend)(screenCls, sel_registerName("mainScreen")) : nil;
 		if (mainScreen) {
@@ -815,12 +856,20 @@ battery_post_notifications(void)
 		if (dCenter) {
 			SEL addObs = sel_registerName("addObserverForName:object:queue:usingBlock:");
 			void (^block)(id) = ^(id note) {
-				float b = ((float (*)(id, SEL))objc_msgSend)(mainScreen, sel_registerName("brightness"));
-				update_oled_dimmer(b);
+				(void)note;
+				Class sc = objc_getClass("UIScreen");
+				id ms = sc ? ((id (*)(Class, SEL))objc_msgSend)(sc, sel_registerName("mainScreen")) : nil;
+				if (ms) {
+					float b = ((float (*)(id, SEL))objc_msgSend)(ms, sel_registerName("brightness"));
+					update_oled_dimmer(b);
+				}
 			};
 			((void (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(dCenter, addObs,
 			    (id)CFSTR("UIScreenBrightnessDidChangeNotification"), nil, nil, block);
 		}
+	}
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		battery_post_notifications();
 	});
 }
 
@@ -862,10 +911,21 @@ gpu_draws(void)
 		}
 	}
 	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
+	io_service_t mali = IOServiceGetMatchingService(0, IOServiceMatching("HakiosMali"));
+	bool has_gpu = (gpu != 0 || mali != 0);
+	static int gpu_draws_logged;
+	if (!gpu_draws_logged) {
+		gpu_draws_logged = 1;
+		say("hakios: SpringBoard: gpu_draws() check: HakiosGPU=%u HakiosMali=%u (returning %d)\n",
+		    (unsigned)gpu, (unsigned)mali, has_gpu ? 1 : 0);
+	}
+	if (mali != 0) {
+		IOObjectRelease(mali);
+	}
 	if (gpu != 0) {
 		IOObjectRelease(gpu);
 	}
-	return gpu != 0;
+	return has_gpu;
 }
 
 /*

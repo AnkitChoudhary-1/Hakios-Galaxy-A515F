@@ -222,6 +222,73 @@ SYSCTL_DECL(_kern_hakios);
 static uint32_t gShownSurface;
 SYSCTL_UINT(_kern_hakios, OID_AUTO, fb_surface, CTLFLAG_RD | CTLFLAG_LOCKED, &gShownSurface, 0, "the IOSurface last put on the panel");
 
+/* Lifetime counters. Reading a report must never stall the presenter or touch MMIO. */
+static uint32_t gPresentBuffers, gPresentFrames, gPresentCpuLayers, gPresentTimeouts, gActiveChanges;
+static uint64_t gPresentBlitUs, gFrameIntervalUs;
+static uint32_t gActiveIntervals, gOver20ms;
+static uint32_t gDeconDoubleActive, gDeconTrigActive, gDeconSwaps, gDeconReplaced, gDeconLate, gDeconShown;
+static uint32_t gDeconActiveAddr, gDeconRequestedAddr, gDeconPhysAddrs[3];
+static uint32_t gFBLogicalW, gFBLogicalH, gFBPanelW, gFBPanelH, gFBScaleReported, gFBRowBytesReported;
+static char gDeconSetupNote[200];
+static int
+fb_present SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	char text[800];
+	snprintf(text, sizeof(text),
+	    "scanout_buffers=%u submitted_frames=%u sampled_active_changes=%u cpu_layers=%u "
+	    "cpu_present_us_total=%llu fence_timeout_drops=%u active_intervals=%u active_interval_us_total=%llu over_20ms=%u "
+	    "decon_double=%u decon_trig=%u shown_idx=%u swaps=%u replaced=%u late=%u "
+	    "phys=%#x,%#x,%#x active=%#x requested=%#x logical=%ux%u panel=%ux%u scale=%u rowbytes=%u note=\"%s\"",
+	    __atomic_load_n(&gPresentBuffers, __ATOMIC_RELAXED), __atomic_load_n(&gPresentFrames, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gActiveChanges, __ATOMIC_RELAXED), __atomic_load_n(&gPresentCpuLayers, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gPresentBlitUs, __ATOMIC_RELAXED), __atomic_load_n(&gPresentTimeouts, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gActiveIntervals, __ATOMIC_RELAXED), __atomic_load_n(&gFrameIntervalUs, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gOver20ms, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDeconDoubleActive, __ATOMIC_RELAXED), __atomic_load_n(&gDeconTrigActive, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDeconShown, __ATOMIC_RELAXED), __atomic_load_n(&gDeconSwaps, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDeconReplaced, __ATOMIC_RELAXED), __atomic_load_n(&gDeconLate, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDeconPhysAddrs[0], __ATOMIC_RELAXED), __atomic_load_n(&gDeconPhysAddrs[1], __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDeconPhysAddrs[2], __ATOMIC_RELAXED), __atomic_load_n(&gDeconActiveAddr, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gDeconRequestedAddr, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gFBLogicalW, __ATOMIC_RELAXED), __atomic_load_n(&gFBLogicalH, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gFBPanelW, __ATOMIC_RELAXED), __atomic_load_n(&gFBPanelH, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gFBScaleReported, __ATOMIC_RELAXED), __atomic_load_n(&gFBRowBytesReported, __ATOMIC_RELAXED),
+	    gDeconSetupNote[0] ? gDeconSetupNote : "none");
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_present, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, fb_present, "A", "Framebuffer presentation counters (active intervals up to 100 ms)");
+
+/* Apply software brightness to the final pixels when the platform has no panel brightness driver. */
+static TUNABLE(uint32_t, gFBDim, "fb_dim", 0);
+static uint32_t gFBGain = 256;
+
+static int
+fb_brightness SYSCTL_HANDLER_ARGS
+{
+	int gain = (int)__atomic_load_n(&gFBGain, __ATOMIC_RELAXED);
+	if (req->newptr != USER_ADDR_NULL) {
+		char caller[32] = {};
+
+		proc_name(proc_selfpid(), caller, sizeof(caller));
+		if (!gFBDim || strcmp(caller, "SpringBoard") != 0) {
+			return EPERM;
+		}
+	}
+	int error = sysctl_handle_int(oidp, &gain, 0, req);
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (gain < 13 || gain > 256) {
+			return EINVAL;
+		}
+		__atomic_store_n(&gFBGain, (uint32_t)gain, __ATOMIC_RELAXED);
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, fb_brightness, "I", "software brightness gain out of 256");
+
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
 static TUNABLE(uint32_t, gQueue, "fb_queue", 2);
 static inline unsigned
@@ -321,6 +388,7 @@ measurePanel(__unused void * arg, __unused wait_result_t wr)
 static TUNABLE(uint32_t, gBench, "fb_bench", 0);
 /* Boot-args fb_decon=PHYSICAL and fb_decon_trig=1: the Exynos display controller and its trigger (see deconBefore()). */
 static TUNABLE(uint64_t, gDeconPhysical, "fb_decon", 0);
+static TUNABLE(uint32_t, gDeconProbe, "fb_decon_probe", 0);
 static TUNABLE(uint32_t, gDeconTrig, "fb_decon_trig", 0);
 /* Boot-arg fb_decon_double=1: two framebuffers, DECON shown one while the other is written (see deconDoubleSetup()). */
 static TUNABLE(uint32_t, gDeconDouble, "fb_decon_double", 0);
@@ -530,7 +598,8 @@ public:
 	void publishRefresh(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	bool show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void releaseSwapSlot(void);
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
 	bool fFilterFrame;              /* this frame came slowly: filtered as it is (fb_filter=2) */
@@ -716,7 +785,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fDecon = deconRegisters();
 	if (fDecon != 0) {
 		fDeconTrig = gDeconTrig != 0;
-		if (kernel_thread_start(deconProbeMain, this, &thread) == KERN_SUCCESS) {
+		if (gDeconProbe && kernel_thread_start(deconProbeMain, this, &thread) == KERN_SUCCESS) {
 			thread_deallocate(thread);
 		}
 	}
@@ -752,8 +821,21 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (fDecon != 0 && gDeconDouble) {
 		deconDoubleSetup();
 	}
+	__atomic_store_n(&gPresentBuffers, fDouble ? fDoubleCount : 1u, __ATOMIC_RELAXED);
+	__atomic_store_n(&gDeconDoubleActive, fDouble ? 1u : 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&gDeconTrigActive, fDeconTrig ? 1u : 0u, __ATOMIC_RELAXED);
+	for (unsigned p = 0; p < 3; p++) {
+		__atomic_store_n(&gDeconPhysAddrs[p], fDoublePhys[p], __ATOMIC_RELAXED);
+	}
+	if (fDoubleSaid[0]) {
+		strlcpy(gDeconSetupNote, fDoubleSaid, sizeof(gDeconSetupNote));
+	}
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
+	__atomic_store_n(&gFBPanelW, fPanelWidth, __ATOMIC_RELAXED);
+	__atomic_store_n(&gFBPanelH, fPanelHeight, __ATOMIC_RELAXED);
+	__atomic_store_n(&gFBRowBytesReported, fRowBytes, __ATOMIC_RELAXED);
+	__atomic_store_n(&gFBScaleReported, gFBScale, __ATOMIC_RELAXED);
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
 		static const char * const places[][2] = { { "/chosen", "display-scale" }, { "/product", "artwork-scale-factor" } };
 		uint32_t scale = gFBScale;
@@ -780,6 +862,8 @@ IOMobileFramebuffer::start(IOService * provider)
 			}
 		}
 	}
+	__atomic_store_n(&gFBLogicalW, fWidth, __ATOMIC_RELAXED);
+	__atomic_store_n(&gFBLogicalH, fHeight, __ATOMIC_RELAXED);
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
 	fDiff = gDiff != 0;
@@ -948,6 +1032,15 @@ filtered_pixel(const uint32_t *from, uint32_t c, uint32_t w)
 	return w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 }
 
+static inline uint32_t
+dim_pixel(uint32_t pixel, uint32_t gain)
+{
+	uint32_t rb = ((pixel & 0x00ff00ffu) * gain >> 8) & 0x00ff00ffu;
+	uint32_t green = ((pixel & 0x0000ff00u) * gain >> 8) & 0x0000ff00u;
+
+	return (pixel & 0xff000000u) | rb | green;
+}
+
 /* Paired 64-bit framebuffer stores reduce scalar write instructions.
  * memcpy of eight bytes emits a general-register store; no FP/SIMD registers.
  * Preserve exact scalar interpolation and never read past the final column. */
@@ -984,6 +1077,22 @@ nearest_row(uint32_t *out, const uint32_t *from, const uint32_t *column, uint32_
 	if (i < n) out[i] = from[column[i]];
 }
 
+static void
+dimmed_unscaled_row(uint32_t *out, const uint32_t *from, uint32_t n, uint32_t gain)
+{
+	uint32_t i = 0;
+	if (n && ((uintptr_t)out & 7)) {
+		out[0] = dim_pixel(from[0], gain);
+		i = 1;
+	}
+	for (; i + 1 < n; i += 2) {
+		uint64_t pair = dim_pixel(from[i], gain);
+		pair |= (uint64_t)dim_pixel(from[i + 1], gain) << 32;
+		memcpy(out + i, &pair, sizeof(pair));
+	}
+	if (i < n) out[i] = dim_pixel(from[i], gain);
+}
+
 /*
  * Where the middle of the `i`th of `out` pixels falls among `in` of them, in 256ths of a pixel,
  * kept within the first and the last.
@@ -1010,6 +1119,7 @@ struct RowJob {
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
 	int32_t         ry0, ry1;       /* the rows of the rectangle that are on the panel: all that is looked at, whatever its size */
 	bool            filter, unscaled;
+	uint32_t        gain;
 	uint64_t        scan;           /* fb_beam: when the scan that is to show the frame begins (0: write at once) */
 };
 
@@ -1042,7 +1152,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
 		if (job->unscaled) {
 			/* not scaled at all */
-			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
+			from = (const uint32_t *)(pixels + (size_t)(sy + y - py0) * stride) + sx;
+			if (job->gain == 256) {
+				memcpy(to + px0, from, (size_t)sw * 4);
+			} else {
+				dimmed_unscaled_row(to + px0, from, (uint32_t)sw, job->gain);
+			}
 			continue;
 		}
 		if (filter) {
@@ -1072,6 +1187,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			for (int32_t x = cx0; x < cx1; x++) {
 				uint32_t value = filter ? blend(from[fColumn[x]], from[fColumn[x] + (fColumnWeight[x] != 0)], fColumnWeight[x]) :
 				    from[fColumn[x]];
+				value = dim_pixel(value, job->gain);
 
 				if (to[x] != value) {
 					fDiffPixels++;
@@ -1082,7 +1198,27 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				}
 			}
 		}
-		if (filter) {
+		if (job->gain != 256) {
+			int32_t x = cx0;
+			if (x < cx1 && ((uintptr_t)(to + x) & 7)) {
+				uint32_t c0 = fColumn[x];
+				uint32_t v0 = filter ? filtered_pixel(from, c0, fColumnWeight[x]) : from[c0];
+				to[x++] = dim_pixel(v0, job->gain);
+			}
+			for (; x + 1 < cx1; x += 2) {
+				uint32_t c0 = fColumn[x], c1 = fColumn[x + 1];
+				uint32_t v0 = filter ? filtered_pixel(from, c0, fColumnWeight[x]) : from[c0];
+				uint32_t v1 = filter ? filtered_pixel(from, c1, fColumnWeight[x + 1]) : from[c1];
+				uint64_t pair = dim_pixel(v0, job->gain);
+				pair |= (uint64_t)dim_pixel(v1, job->gain) << 32;
+				memcpy(to + x, &pair, sizeof(pair));
+			}
+			if (x < cx1) {
+				uint32_t c0 = fColumn[x];
+				uint32_t v0 = filter ? filtered_pixel(from, c0, fColumnWeight[x]) : from[c0];
+				to[x] = dim_pixel(v0, job->gain);
+			}
+		} else if (filter) {
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
 			uint32_t * __restrict out = to + cx0;
@@ -1141,6 +1277,12 @@ deconRegisters(void)
 	char version[128] = "";
 	uint64_t physical = gDeconPhysical;
 
+	/* The loader selects the A51 from this firmware framebuffer. A short
+	 * hakios_kver is a build label and need not contain the SoC name. */
+	if (physical == 0 && vinfo.v_physaddr == 0xca000000ULL &&
+	    vinfo.v_width == 1080 && vinfo.v_height == 2400 && vinfo.v_depth == 32) {
+		physical = DECON_EXYNOS9611;
+	}
 	if (physical == 0 && PE_parse_boot_argn("hakios_kver", version, sizeof(version)) &&
 	    strnstr(version, "-exynos9611-", sizeof(version)) != NULL) {
 		physical = DECON_EXYNOS9611;
@@ -1192,6 +1334,13 @@ IOMobileFramebuffer::deconBefore(void)
 		 */
 		uint32_t active = *(volatile uint32_t *)(fDoubleIdma + IDMA_ACTIVE + IDMA_BASE_ADDR_Y);
 		uint32_t requested = *(volatile uint32_t *)(fDoubleIdma + IDMA_BASE_ADDR_Y);
+		__atomic_store_n(&gDeconActiveAddr, active, __ATOMIC_RELAXED);
+		__atomic_store_n(&gDeconRequestedAddr, requested, __ATOMIC_RELAXED);
+		static uint32_t previousActive;
+		if (active != previousActive && (active == fDoublePhys[0] || active == fDoublePhys[1] || active == fDoublePhys[2])) {
+			if (previousActive) __atomic_fetch_add(&gActiveChanges, 1u, __ATOMIC_RELAXED);
+			previousActive = active;
+		}
 		unsigned i = 0;
 
 		while (i < 2 && (fDoublePhys[i] == active || fDoublePhys[i] == requested)) {
@@ -1297,6 +1446,9 @@ IOMobileFramebuffer::deconAfter(void)
 		deconWrite(fDecon, DECON_SHADOW, deconRead(fDecon, DECON_SHADOW) | DECON_SHADOW_WINDOWS | DECON_SHADOW_GLOBAL);
 		fDoubleShown = fDoubleNext;
 		fDoubleSwaps++;
+		__atomic_store_n(&gDeconShown, fDoubleShown, __ATOMIC_RELAXED);
+		__atomic_store_n(&gDeconSwaps, fDoubleSwaps, __ATOMIC_RELAXED);
+		__atomic_store_n(&gDeconReplaced, fDoubleReplaced, __ATOMIC_RELAXED);
 		return;
 	}
 	if (fDouble) {
@@ -1327,6 +1479,9 @@ IOMobileFramebuffer::deconAfter(void)
 		fDoubleShown = next;
 		fDoublePending = true;
 		fDoubleSwaps++;
+		__atomic_store_n(&gDeconShown, fDoubleShown, __ATOMIC_RELAXED);
+		__atomic_store_n(&gDeconSwaps, fDoubleSwaps, __ATOMIC_RELAXED);
+		__atomic_store_n(&gDeconLate, fDoubleLate, __ATOMIC_RELAXED);
 		return;
 	}
 	if (!fDeconTrig) {
@@ -1986,8 +2141,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.ry1 = py1 > (int32_t) fPanelHeight ? (int32_t) fPanelHeight : py1;
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
+	job.gain = __atomic_load_n(&gFBGain, __ATOMIC_RELAXED);
 	job.scan = fSettling ? 0 : fBeamScan;
 	fStatLayers++;
+	__atomic_fetch_add(&gPresentCpuLayers, 1u, __ATOMIC_RELAXED);
 	fStatClientLayers += s->client != NULL;
 	/* (a layer that does not cover the panel leaves the rest of the buffer as it was -- with two buffers, two frames old) */
 	if (job.ry0 > 0 || job.ry1 < (int32_t) fPanelHeight || cx0 > 0 || cx1 < (int32_t) fPanelWidth) {
@@ -2198,6 +2355,7 @@ IOMobileFramebuffer::presenter(void)
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
 		IOLockUnlock(fSwapLock);
+		bool shown;
 		{
 			uint64_t now = mach_absolute_time();
 
@@ -2206,13 +2364,15 @@ IOMobileFramebuffer::presenter(void)
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
 			}
-			show(swap, surfaces);
+			shown = show(swap, surfaces);
+			unsettled = shown && gFilter == 2 && !fFilterFrame;
 			/*
 			 * Whether the picture changed at all: a frame the same as the one before was drawn for nothing (the page
 			 * under a moving finger stood still for some 50 ms at a time in a video while frames came at 45 a second,
 			 * 16 November). 32 x 32 pixels across the first layer, added up.
 			 */
-			if (surfaces[0] != NULL && surfaces[0]->info.bytesPerElement == 4 && surfaces[0]->info.width != 0) {
+			if (shown && gDeconProbe && surfaces[0] != NULL && surfaces[0]->info.bytesPerElement == 4 &&
+			    surfaces[0]->info.width != 0 && surfaceHolds(surfaces[0], surfaces[0]->info.height, surfaces[0]->info.width)) {
 				MiniIOSurface * s0 = surfaces[0];
 				uint64_t sum = 1469598103934665603ULL;
 
@@ -2235,7 +2395,6 @@ IOMobileFramebuffer::presenter(void)
 			}
 			lastFrame = mach_absolute_time();
 		}
-		unsettled = gFilter == 2 && !fFilterFrame;
 		/*
 		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
 		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one
@@ -2255,7 +2414,7 @@ IOMobileFramebuffer::presenter(void)
 			 * 17 November). Released first (the GPU may draw into it meanwhile: the lines are clean, nothing is written
 			 * back), marked clean only once all of it is out.
 			 */
-			bool own = layer == 0 && s->client == NULL && s->kpixels == s->kbase + PAGE_SIZE;
+			bool own = shown && layer == 0 && s->client == NULL && s->kpixels == s->kbase + PAGE_SIZE;
 			if (own) {
 				s->shownClean = false;
 			}
@@ -2299,8 +2458,18 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fStatSettled++;
 }
 
-/* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
+IOMobileFramebuffer::releaseSwapSlot(void)
+{
+	IOLockLock(fSwapLock);
+	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+	fSwapsWaiting--;
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+	IOLockUnlock(fSwapLock);
+}
+
+/* A swap's surfaces onto the panel, once the GPU is done with them. */
+bool
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
@@ -2312,8 +2481,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
-			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			__atomic_fetch_add(&gPresentTimeouts, 1u, __ATOMIC_RELAXED);
+			releaseSwapSlot();
+			return false;
 		}
 	}
 	fStatWaiting += mach_absolute_time() - began;
@@ -2354,14 +2524,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	deconBefore();
 	shown = began;
 	/* its turn has come: the swap after it may be handed over */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
+	releaseSwapSlot();
 	IOLockLock(fLock);
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
+		if (nanos <= 100 * NSEC_PER_MSEC) {
+			__atomic_fetch_add(&gActiveIntervals, 1u, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&gFrameIntervalUs, nanos / NSEC_PER_USEC, __ATOMIC_RELAXED);
+			if (nanos > 20 * NSEC_PER_MSEC) __atomic_fetch_add(&gOver20ms, 1u, __ATOMIC_RELAXED);
+		}
 		nanos /= NSEC_PER_MSEC;
 		if (nanos >= FRAME_PAUSE) {
 			fFramePauses++;
@@ -2419,7 +2590,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fGraphics = true;
 				PE_initialize_console(NULL, kPEGraphicsMode);
 			}
+			uint64_t copyStart = mach_absolute_time();
 			drawLayer(s, src, dst);
+			__atomic_fetch_add(&gPresentBlitUs, micros(mach_absolute_time() - copyStart), __ATOMIC_RELAXED);
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
 				gShownSurface = sid;
@@ -2434,6 +2607,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fStatRecord += mach_absolute_time() - drawn;
 	fSwapsShown++;
+	__atomic_fetch_add(&gPresentFrames, 1u, __ATOMIC_RELAXED);
 	if (gTouchLat) {
 		hakios_tl("tl: v %u ready %llu shown %llu done %llu cpu %d %d\n", swapWord(swap, SWAP_ID), micros(ready), micros(shown),
 		    micros(drawn), readyCPU, drawnCPU);
@@ -2541,6 +2715,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
+	return true;
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

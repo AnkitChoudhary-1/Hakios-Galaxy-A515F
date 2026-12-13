@@ -35,6 +35,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 #include <mach/vm_param.h>
 #include <vm/vm_kern.h>
 
@@ -493,17 +494,67 @@ static uint64_t mali_running_since;
 /* Where the GPU's time goes, said with each status line: chains on the GPU, and the gaps between one done and the next
  * started while others waited (the interrupt, the worker waking, the start). */
 static uint64_t mali_busy_abs, mali_gap_abs, mali_done_at;
+static uint64_t mali_busy_abs_total, mali_gap_abs_total;
 static uint32_t mali_busy_jobs, mali_gap_jobs;
+static uint32_t mali_busy_jobs_total, mali_gap_jobs_total;
 static bool mali_done_waiting;
 static uint64_t mali_running_jc;
 static bool mali_reset_wanted;
 static uint32_t mali_irq_pending;               /* bits 0 GPU, 1 JOB, 2 MMU: lines that fired and wait for the worker */
 static bool mali_irq_seen[3];
+static bool mali_irq_attached[3];
 static uint32_t mali_resets, mali_heap_faults;
+static uint32_t mali_window_server_jobs;
+
 /* the last troubles, said again in the status line (the kernel log of a whole system's start does not keep them) */
 static char mali_trouble[4][200];
 static char mali_clock_state[240];             /* what the clock steps found (below) */
 static uint32_t mali_trouble_count;
+
+static int
+mali_diagnostic SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char text[1400];
+	if (!lck_mtx_try_lock(&mali_lock)) return EBUSY;
+	uint64_t busy_ns = 0, gap_ns = 0;
+	absolutetime_to_nanoseconds(mali_busy_abs_total, &busy_ns);
+	absolutetime_to_nanoseconds(mali_gap_abs_total, &gap_ns);
+	uint64_t avg_busy_us = mali_busy_jobs_total ? busy_ns / mali_busy_jobs_total / 1000 : 0;
+	uint64_t avg_gap_us = mali_gap_jobs_total ? gap_ns / mali_gap_jobs_total / 1000 : 0;
+	int n = snprintf(text, sizeof(text),
+	    "ready=%u submitted=%u retired=%u failed=%u resets=%u heap_faults=%u queued=%u running=%u backboardd_submitted=%u "
+	    "busy_jobs=%u avg_busy_us=%llu gap_jobs=%u avg_gap_us=%llu "
+	    "irq_gpu=%llu irq_job=%llu irq_mmu=%llu attached=%u%u%u seen=%u%u%u "
+	    "selftest=\"%s\" clock=\"%s\"",
+	    (unsigned)mali_kept, mali_submitted, mali_completed, mali_failed, mali_resets, mali_heap_faults,
+	    mali_queue_count, mali_running, mali_window_server_jobs,
+	    mali_busy_jobs_total, (unsigned long long)avg_busy_us,
+	    mali_gap_jobs_total, (unsigned long long)avg_gap_us,
+	    (unsigned long long)gic_v3_spi_count(IRQ_GPU),
+	    (unsigned long long)gic_v3_spi_count(IRQ_JOB),
+	    (unsigned long long)gic_v3_spi_count(IRQ_MMU),
+	    (unsigned)mali_irq_attached[0], (unsigned)mali_irq_attached[1], (unsigned)mali_irq_attached[2],
+	    (unsigned)mali_irq_seen[0], (unsigned)mali_irq_seen[1], (unsigned)mali_irq_seen[2],
+	    HakiosMaliSelfTest(), mali_clock_state[0] ? mali_clock_state : "none");
+	if (n > 0 && (size_t)n < sizeof(text)) {
+		uint32_t start_t = mali_trouble_count > 4 ? mali_trouble_count - 4 : 0;
+		for (uint32_t t = start_t; t < mali_trouble_count && (size_t)n < sizeof(text) - 8; t++) {
+			int added = snprintf(text + n, sizeof(text) - (size_t)n, " trouble_%u=\"%s\"", t + 1, mali_trouble[t % 4]);
+			if (added <= 0) break;
+			n += added;
+			if ((size_t)n >= sizeof(text)) {
+				n = (int)sizeof(text) - 1;
+				break;
+			}
+		}
+	}
+	lck_mtx_unlock(&mali_lock);
+	return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, hakios_a51gpu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, mali_diagnostic, "A", "A51 Mali jobs and window server submissions");
+
 
 static void
 trouble(const char *format, ...) __printflike(1, 2);
@@ -806,8 +857,11 @@ mali_start_next(void)
 	mali_running_jc = jc;
 	mali_running_since = mach_absolute_time();
 	if (mali_done_waiting) {
-		mali_gap_abs += mali_running_since - mali_done_at;
+		uint64_t gap = mali_running_since - mali_done_at;
+		mali_gap_abs += gap;
 		mali_gap_jobs++;
+		mali_gap_abs_total += gap;
+		mali_gap_jobs_total++;
 		mali_done_waiting = false;
 	}
 	mwr(JS_HEAD_NEXT_LO(slot), (uint32_t)jc);
@@ -830,8 +884,11 @@ mali_retire(bool ok)
 		mali_failed++;
 	}
 	mali_done_at = mach_absolute_time();
-	mali_busy_abs += mali_done_at - mali_running_since;
+	uint64_t busy = mali_done_at - mali_running_since;
+	mali_busy_abs += busy;
 	mali_busy_jobs++;
+	mali_busy_abs_total += busy;
+	mali_busy_jobs_total++;
 	mali_done_waiting = mali_queue_count != 0;
 	mali_completed = mali_running;
 	mali_running = 0;
@@ -840,7 +897,7 @@ mali_retire(bool ok)
 
 /* A chain to run after those given before it. Its fence, or 0 when the queue is full or the GPU is not kept. */
 uint32_t
-hakios_mali_submit(uint64_t jc, uint32_t requirements)
+hakios_mali_submit(uint64_t jc, uint32_t requirements, bool window_server)
 {
 	uint32_t fence = 0;
 
@@ -856,6 +913,9 @@ hakios_mali_submit(uint64_t jc, uint32_t requirements)
 		mali_queue[at].requirements = requirements;
 		mali_queue[at].fence = fence;
 		mali_queue_count++;
+		if (window_server) {
+			mali_window_server_jobs++;
+		}
 		mali_start_next();
 	}
 	lck_mtx_unlock(&mali_lock);
@@ -1194,7 +1254,7 @@ mali_worker(__unused void *parameter, __unused wait_result_t result)
 	for (uint32_t i = 0; i < 3; i++) {
 		kern_return_t kr = gic_v3_spi_attach(IRQ_GPU + i, true, mali_irq, NULL);
 
-		attached[i] = kr == KERN_SUCCESS;
+		attached[i] = mali_irq_attached[i] = kr == KERN_SUCCESS;
 		if (!attached[i]) {
 			printf("a51gpu: interrupt %u (%s) cannot be had (%d): it is looked for instead\n", IRQ_GPU + i, names[i], kr);
 		}
