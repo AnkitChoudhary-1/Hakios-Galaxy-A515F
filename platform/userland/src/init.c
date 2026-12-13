@@ -1132,8 +1132,6 @@ restore_var(void)
 		mkdir("/private/var/mobile/Library/Caches/com.apple.PosterBoard", 0755);
 		chown("/private/var/mobile/Library/Caches/com.apple.PosterBoard", 501, 501);
 	}
-	unlink("/private/var/mobile/Library/Logs/hakios-backboardd.log");
-	unlink("/private/var/mobile/Library/Logs/hakios-springboard.log");
 }
 
 static int

@@ -42,7 +42,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -57,33 +56,6 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
 #define HAKIOS_GL "/redwood/lib/libhakios.gl.dylib"
 
 static uintptr_t slide;
-
-#define BB_LOG_PATH "/private/var/mobile/Library/Logs/hakios-backboardd.log"
-#define BB_LOG_CAP  65536u
-static size_t bb_log_bytes;
-static pthread_mutex_t bb_log_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void
-bb_log_write(const char *buf, size_t n)
-{
-	const char *prog = getprogname();
-	if (prog == NULL || strcmp(prog, "backboardd") != 0 || n == 0) {
-		return;
-	}
-	pthread_mutex_lock(&bb_log_lock);
-	if (bb_log_bytes < BB_LOG_CAP) {
-		size_t room = BB_LOG_CAP - bb_log_bytes;
-		size_t take = n < room ? n : room;
-		mkdir("/private/var/mobile/Library/Logs", 0775);
-		int fd = open(BB_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
-		if (fd >= 0) {
-			ssize_t wrote = write(fd, buf, take);
-			if (wrote > 0) bb_log_bytes += (size_t)wrote;
-			close(fd);
-		}
-	}
-	pthread_mutex_unlock(&bb_log_lock);
-}
 
 static void
 say(const char *format, ...)
@@ -102,7 +74,6 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
-	bb_log_write(line, (size_t)n);
 }
 
 /* Replace one entry of a virtual table (unslid address `slot`) that must now hold `expected`. */

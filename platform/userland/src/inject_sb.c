@@ -59,33 +59,6 @@
 /* where what is said goes: the standard error, which is the console's for SpringBoard (an application's is nowhere) */
 static int say_fd = 2;
 
-#define SB_LOG_PATH "/private/var/mobile/Library/Logs/hakios-springboard.log"
-#define SB_LOG_CAP  65536u
-static size_t sb_log_bytes;
-static pthread_mutex_t sb_log_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void
-sb_log_write(const char *buf, size_t n)
-{
-	const char *prog = getprogname();
-	if (prog == NULL || strcmp(prog, "SpringBoard") != 0 || n == 0) {
-		return;
-	}
-	pthread_mutex_lock(&sb_log_lock);
-	if (sb_log_bytes < SB_LOG_CAP) {
-		size_t room = SB_LOG_CAP - sb_log_bytes;
-		size_t take = n < room ? n : room;
-		mkdir("/private/var/mobile/Library/Logs", 0775);
-		int fd = open(SB_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
-		if (fd >= 0) {
-			ssize_t wrote = write(fd, buf, take);
-			if (wrote > 0) sb_log_bytes += (size_t)wrote;
-			close(fd);
-		}
-	}
-	pthread_mutex_unlock(&sb_log_lock);
-}
-
 static void
 say(const char *format, ...)
 {
@@ -101,7 +74,6 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(say_fd, line, (size_t)n);
-	sb_log_write(line, (size_t)n);
 }
 
 /*

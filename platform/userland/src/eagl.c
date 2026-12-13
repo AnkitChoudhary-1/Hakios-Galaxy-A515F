@@ -61,7 +61,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <IOSurface/IOSurfaceRef.h>
@@ -76,7 +75,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -161,30 +159,6 @@ static long eagl_missing(void *context, unsigned offset);
 #include "eagl_gen.h"
 #undef EAGL_GEN_DECLARATIONS
 
-#define GL_LOG_PATH "/private/var/mobile/Library/Logs/hakios-backboardd.log"
-#define GL_LOG_CAP  65536u
-static size_t gl_log_bytes;
-static pthread_mutex_t gl_log_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static void
-gl_log_write(const char *buf, size_t n)
-{
-	if (n == 0) return;
-	pthread_mutex_lock(&gl_log_lock);
-	if (gl_log_bytes < GL_LOG_CAP) {
-		size_t room = GL_LOG_CAP - gl_log_bytes;
-		size_t take = n < room ? n : room;
-		mkdir("/private/var/mobile/Library/Logs", 0775);
-		int fd = open(GL_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
-		if (fd >= 0) {
-			ssize_t wrote = write(fd, buf, take);
-			if (wrote > 0) gl_log_bytes += (size_t)wrote;
-			close(fd);
-		}
-	}
-	pthread_mutex_unlock(&gl_log_lock);
-}
-
 static void
 say(const char *format, ...)
 {
@@ -200,7 +174,6 @@ say(const char *format, ...)
 		n = sizeof(line) - 1;
 	}
 	write(2, line, (size_t)n);
-	gl_log_write(line, (size_t)n);
 }
 
 static void
@@ -214,9 +187,7 @@ eagl_trace(const char *format, ...)
 	n = vsnprintf(line + 4, sizeof(line) - 4, format, ap) + 4;
 	va_end(ap);
 	if (n < 4) return;
-	size_t len = n > (int)sizeof(line) - 1 ? sizeof(line) - 1 : (size_t)n;
-	write(2, line, len);
-	gl_log_write(line, len);
+	write(2, line, n > (int)sizeof(line) - 1 ? sizeof(line) - 1 : (size_t)n);
 }
 
 static void
