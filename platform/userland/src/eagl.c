@@ -719,8 +719,8 @@ surface_shared(struct eagl *e, struct image *image)
  * change seen makes it looked at every frame again. A still picture that does change is seen at most STILL_EVERY frames
  * late (67 ms); what keeps changing, a picture a program animates, is looked at every frame.
  */
-#define STILL_LOOKS     120
-#define STILL_EVERY     8
+#define STILL_LOOKS     4
+#define STILL_EVERY     16
 static int still_seldom = 1;                    /* boot-arg glstill=0: every surface looked at every frame (for comparing) */
 static bool
 surface_changed(struct eagl *e, struct image *image)

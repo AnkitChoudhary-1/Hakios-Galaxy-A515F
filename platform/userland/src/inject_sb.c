@@ -617,7 +617,7 @@ cellular_hook(void)
 			if (screen) {
 				static float last_b = -1.0f;
 				float curB = ((float (*)(id, SEL))objc_msgSend)(screen, sel_registerName("brightness"));
-				if (curB != last_b) {
+				if (curB > 0.0f && curB != last_b) {
 					last_b = curB;
 					update_oled_dimmer(curB);
 				}
@@ -637,25 +637,23 @@ static void my_setBrightness(id self, SEL sel, float b)
 	update_oled_dimmer(b);
 }
 
-static void (*orig_slider_setValue)(id, SEL, float) = NULL;
-static void my_slider_setValue(id self, SEL sel, float val)
-{
-	if (orig_slider_setValue) orig_slider_setValue(self, sel, val);
-	Class scrCls = objc_getClass("UIScreen");
-	if (scrCls) {
-		id screen = ((id (*)(Class, SEL))objc_msgSend)(scrCls, sel_registerName("mainScreen"));
-		if (screen) {
-			float b = ((float (*)(id, SEL))objc_msgSend)(screen, sel_registerName("brightness"));
-			update_oled_dimmer(b);
-		}
-	}
-}
-
 /* OLED Software Dimmer for Control Center Brightness Slider */
 static id s_dimmer_window = nil;
 static float s_last_dimmer_b = -1.0f;
 
 static void update_oled_dimmer(float b)
+{
+	static int last_pct = -1;
+	if (b < 0.0f) b = 0.0f;
+	if (b > 1.0f) b = 1.0f;
+	int pct = (int)(b * 1000.0f + 0.5f);
+	if (pct != last_pct) {
+		last_pct = pct;
+		sysctlbyname("kern.hakios.fb_bl_pct", NULL, NULL, &pct, sizeof(pct));
+	}
+}
+
+static void update_oled_dimmer_unused(float b)
 {
 	if (b < 0.05f) b = 0.05f;
 	if (b > 1.0f) b = 1.0f;
@@ -833,7 +831,7 @@ battery_post_notifications(void)
 				id ms = sc ? ((id (*)(Class, SEL))objc_msgSend)(sc, sel_registerName("mainScreen")) : nil;
 				if (ms) {
 					float b = ((float (*)(id, SEL))objc_msgSend)(ms, sel_registerName("brightness"));
-					update_oled_dimmer(b);
+					if (b > 0.0f) update_oled_dimmer(b);
 				}
 			};
 			((void (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(dCenter, addObs,
@@ -2483,15 +2481,6 @@ hakios_springboard_init(void)
 				say("hakios: hooked UIScreen setBrightness:\n");
 			}
 		}
-		Class sliderCls = objc_getClass("CCUIContinuousSliderView");
-		if (sliderCls) {
-			Method m = class_getInstanceMethod(sliderCls, sel_registerName("setValue:"));
-			if (m && method_getImplementation(m) != (IMP)my_slider_setValue) {
-				orig_slider_setValue = (void (*)(id, SEL, float))method_getImplementation(m);
-				method_setImplementation(m, (IMP)my_slider_setValue);
-				say("hakios: hooked CCUIContinuousSliderView setValue:\n");
-			}
-		}
 		Class uidev = objc_getClass("UIDevice");
 		SEL current = sel_registerName("currentDevice");
 		SEL monitoring = sel_registerName("setBatteryMonitoringEnabled:");
@@ -2526,7 +2515,7 @@ hakios_springboard_init(void)
 			SEL addObs = sel_registerName("addObserverForName:object:queue:usingBlock:");
 			void (^block)(id) = ^(id note) {
 				float b = ((float (*)(id, SEL))objc_msgSend)(mainScreen, sel_registerName("brightness"));
-				update_oled_dimmer(b);
+				if (b > 0.0f) update_oled_dimmer(b);
 			};
 			((void (*)(id, SEL, id, id, id, void (^)(id)))objc_msgSend)(dCenter, addObs,
 			    (id)CFSTR("UIScreenBrightnessDidChangeNotification"), nil, nil, block);

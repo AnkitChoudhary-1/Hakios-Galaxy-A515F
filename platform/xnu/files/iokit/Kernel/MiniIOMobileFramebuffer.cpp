@@ -264,7 +264,7 @@ fb_present SYSCTL_HANDLER_ARGS
 	    gDeconSetupNote[0] ? gDeconSetupNote : "none");
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
-SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_present, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_present, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     0, 0, fb_present, "A", "Framebuffer presentation counters (active intervals up to 100 ms)");
 
 static int
@@ -460,6 +460,19 @@ static TUNABLE(uint64_t, gDeconSecond, "fb_decon_second", 0);   /* the second bu
 static TUNABLE(uint64_t, gDeconThird, "fb_decon_third", 0);     /* ... and a third's (with fb_decon_second) */
 static TUNABLE(uint32_t, gDeconSwitchIdle, "fb_decon_switch_idle", 0);  /* a test: hand a frame over only between transfers */
 static TUNABLE(uint32_t, gScaler, "fb_scaler", 0);
+static TUNABLE(uint32_t, gBL, "fb_bl", 0);
+static TUNABLE(uint32_t, gBLCurve, "fb_bl_curve", 1);
+#define DSIM0_PHYS              0x148E0000ULL
+#define DSIM_PKTHDR             0x0058
+#define DSIM_PAYLOAD            0x005C
+#define DSIM_FIFOCTRL           0x0068
+#define  DSIM_FIFO_PL_FULL      (1u << 9)
+#define  DSIM_FIFO_PH_EMPTY     (1u << 10)
+#define  DSIM_FIFO_PH_FULL      (1u << 11)
+#define DSI_DCS_SHORT_WRITE_1   0x15
+#define DSI_DCS_LONG_WRITE      0x39
+#define kBacklightMax           65536
+#define kPanelMaxNits           420
 static vm_offset_t deconRegisters(void);
 
 static uint64_t
@@ -738,9 +751,314 @@ private:
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
 	void record(MiniIOSurface * s);
+	/* fb_bl=1: Exynos 9611 DSIM0 hardware OLED brightness (DCS 0x51/0x53) + AppleARMBacklight */
+	vm_offset_t fDsim;
+	IOLock * fDsimLock;
+	uint32_t fBLDBVSent;
+	bool fBLWrctrldSent;
+	bool dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t length);
+public:
+	void brightnessRequest(uint32_t nits16);
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+
+static void publishBacklight(IOMobileFramebuffer * fb);
+static inline uint32_t deconRead(vm_offset_t d, uint32_t offset);
+static inline void deconWrite(vm_offset_t d, uint32_t offset, uint32_t value);
+static void setNumber(OSDictionary * dict, const char * key, uint64_t value);
+
+bool
+IOMobileFramebuffer::dsimPacket(uint8_t type, const uint8_t * bytes, uint32_t length)
+{
+	uint64_t began = mach_absolute_time(), limit;
+	uint32_t header;
+	bool longp = (type == DSI_DCS_LONG_WRITE);
+
+	if (fDsim == 0) {
+		return false;
+	}
+	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &limit);
+	while (deconRead(fDsim, DSIM_FIFOCTRL) & (DSIM_FIFO_PH_FULL | DSIM_FIFO_PL_FULL)) {
+		if (mach_absolute_time() - began > limit) {
+			return false;
+		}
+		IODelay(10);
+	}
+	if (longp) {
+		for (uint32_t i = 0; i < length; i += 4) {
+			uint32_t word = 0;
+
+			for (uint32_t b = 0; b < 4 && i + b < length; b++) {
+				word |= (uint32_t) bytes[i + b] << (8 * b);
+			}
+			deconWrite(fDsim, DSIM_PAYLOAD, word);
+		}
+		header = type | ((length & 0xff) << 8) | (((length >> 8) & 0xff) << 16);
+	} else {
+		header = type | ((uint32_t) (length > 0 ? bytes[0] : 0) << 8) | ((uint32_t) (length > 1 ? bytes[1] : 0) << 16);
+	}
+	deconWrite(fDsim, DSIM_PKTHDR, header);
+	while (!(deconRead(fDsim, DSIM_FIFOCTRL) & DSIM_FIFO_PH_EMPTY)) {
+		if (mach_absolute_time() - began > limit) {
+			return false;
+		}
+		IODelay(10);
+	}
+	return true;
+}
+
+void
+IOMobileFramebuffer::brightnessRequest(uint32_t nits16)
+{
+	if (!gBL || fDsim == 0 || fDsimLock == NULL) {
+		return;
+	}
+	uint32_t max16 = (uint32_t) kPanelMaxNits << 16;
+	uint32_t clamped = nits16 > max16 ? max16 : nits16;
+	uint32_t dbv = clamped == 0 ? 4 : 4 + (uint32_t) (((uint64_t) clamped * 1019) / max16);
+	if (dbv > 1023) {
+		dbv = 1023;
+	}
+
+	IOLockLock(fDsimLock);
+	if (dbv != fBLDBVSent) {
+		bool ok = true;
+		if (!fBLWrctrldSent) {
+			const uint8_t wrctrld[2] = { 0x53, 0x28 };
+			ok = dsimPacket(DSI_DCS_SHORT_WRITE_1, wrctrld, sizeof(wrctrld));
+			if (ok) {
+				fBLWrctrldSent = true;
+			}
+		}
+		if (ok) {
+			const uint8_t bl[3] = { 0x51, (uint8_t) ((dbv >> 8) & 0x3), (uint8_t) (dbv & 0xff) };
+			ok = dsimPacket(DSI_DCS_LONG_WRITE, bl, sizeof(bl));
+			if (ok) {
+				fBLDBVSent = dbv;
+			}
+		}
+		static uint32_t blPrints;
+		if (blPrints++ < 16 || !ok) {
+			IOLog("MiniIOMobileFramebuffer: fb_bl: %u.%02u nits -> DBV %u (%s)\n",
+			    clamped >> 16, ((clamped & 0xffff) * 100) >> 16, dbv, ok ? "ok" : "timeout");
+		}
+	}
+	IOLockUnlock(fDsimLock);
+}
+
+IOReturn
+IOMobileFramebuffer::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	OSNumber * level;
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	level = OSDynamicCast(OSNumber, dict->getObject("IOMFBBrightnessLevel"));
+	if (level != NULL) {
+		brightnessRequest(level->unsigned32BitValue());
+		return kIOReturnSuccess;
+	}
+	return IOService::setProperties(properties);
+}
+
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+
+public:
+	IOMobileFramebuffer * fFB;
+	uint32_t fValue;
+
+	void publishParameters(void);
+	bool takeBrightness(OSObject * value);
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+void
+AppleARMBacklight::publishParameters(void)
+{
+	OSDictionary * parameters = OSDictionary::withCapacity(1);
+	OSDictionary * brightness = OSDictionary::withCapacity(3);
+
+	if (parameters != NULL && brightness != NULL) {
+		setNumber(brightness, "min", 0);
+		setNumber(brightness, "max", kBacklightMax);
+		setNumber(brightness, "value", fValue);
+		parameters->setObject("brightness", brightness);
+		setProperty("IODisplayParameters", parameters);
+	}
+	OSSafeReleaseNULL(brightness);
+	OSSafeReleaseNULL(parameters);
+}
+
+static const uint32_t gSliderNits16[33] = {
+	131072, 144448, 192532, 281038, 413468, 592454, 820135, 1098329, 1428622, 1812428, 2251025, 2745581, 3297175,
+	3906808, 4575419, 5303888, 6093048, 6943688, 7856557, 8832373, 9871819, 10975551, 12144201, 13378376, 14678660,
+	16045619, 17479800, 18981731, 20551927, 22190886, 23899093, 25677018, 27525120,
+};
+
+static uint32_t
+legacyToNits16(uint32_t value)
+{
+	if (!gBLCurve) {
+		return (uint32_t) ((uint64_t) value * kPanelMaxNits);
+	}
+	if (value == 0) {
+		return 0;
+	}
+	int64_t lo = kBacklightMax / 40, span = (int64_t) kBacklightMax * 95 / 100;
+	int64_t s = ((int64_t) value - lo) * kBacklightMax / span;
+	s = s < 0 ? 0 : s > kBacklightMax ? kBacklightMax : s;
+	uint32_t i = (uint32_t) (s >> 11), frac = (uint32_t) (s & 2047);
+	if (i >= 32) {
+		return gSliderNits16[32];
+	}
+	return gSliderNits16[i] + (uint32_t) (((uint64_t) (gSliderNits16[i + 1] - gSliderNits16[i]) * frac) >> 11);
+}
+
+static int gBLPct = 500;
+
+static int
+fb_bl_pct SYSCTL_HANDLER_ARGS
+{
+	int pct = __atomic_load_n(&gBLPct, __ATOMIC_RELAXED);
+	int error = sysctl_handle_int(oidp, &pct, 0, req);
+	if (error == 0 && req->newptr != USER_ADDR_NULL) {
+		if (pct < 0) pct = 0;
+		if (pct > 1000) pct = 1000;
+		__atomic_store_n(&gBLPct, pct, __ATOMIC_RELAXED);
+		if (gBL && IOMobileFramebuffer::gBenchSelf != NULL) {
+			uint32_t v = (uint32_t) (((uint64_t) pct * kBacklightMax) / 1000);
+			IOMobileFramebuffer::gBenchSelf->brightnessRequest(legacyToNits16(v));
+		}
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, fb_bl_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_KERN,
+    0, 0, fb_bl_pct, "I", "hardware OLED brightness permille (0..1000)");
+
+bool
+AppleARMBacklight::takeBrightness(OSObject * value)
+{
+	OSNumber * number = OSDynamicCast(OSNumber, value);
+	OSDictionary * dict = OSDynamicCast(OSDictionary, value);
+
+	if (number == NULL && dict != NULL) {
+		number = OSDynamicCast(OSNumber, dict->getObject("value"));
+	}
+	if (number == NULL) {
+		return false;
+	}
+	fValue = number->unsigned32BitValue() > kBacklightMax ? kBacklightMax : number->unsigned32BitValue();
+	publishParameters();
+	if (fFB != NULL) {
+		fFB->brightnessRequest(legacyToNits16(fValue));
+	}
+	return true;
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject * properties)
+{
+	OSDictionary * dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator * keys;
+	OSSymbol * key;
+	bool taken = false;
+
+	if (dict == NULL) {
+		return kIOReturnBadArgument;
+	}
+	OSNumber * nits = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"));
+	if (nits != NULL) {
+		uint64_t raw = nits->unsigned64BitValue();
+		uint32_t native = raw > ((uint64_t) kPanelMaxNits << 16) ? (uint32_t) kPanelMaxNits << 16 : (uint32_t) raw;
+		setProperty("brightness-nits", native, 32);
+		if (fFB != NULL) {
+			fFB->brightnessRequest(native);
+		}
+		taken = true;
+	}
+	OSNumber * nitsCap = OSDynamicCast(OSNumber, dict->getObject("brightness-nits-cap"));
+	if (nitsCap != NULL) {
+		setProperty("brightness-nits-cap", nitsCap);
+		taken = true;
+	}
+	keys = OSCollectionIterator::withCollection(dict);
+	while (keys != NULL && (key = OSDynamicCast(OSSymbol, keys->getNextObject())) != NULL) {
+		OSObject * value = dict->getObject(key);
+		if (key->isEqualTo("brightness")) {
+			taken |= takeBrightness(value);
+		} else if (key->isEqualTo("IODisplayParameters") && OSDynamicCast(OSDictionary, value) != NULL) {
+			OSObject * inner = ((OSDictionary *) value)->getObject("brightness");
+			taken |= inner != NULL && takeBrightness(inner);
+		}
+	}
+	OSSafeReleaseNULL(keys);
+	return taken ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
+static void
+publishBacklight(IOMobileFramebuffer * fb)
+{
+	AppleARMBacklight * backlight = OSTypeAlloc(AppleARMBacklight);
+
+	if (backlight != NULL && backlight->init() && backlight->attach(fb)) {
+		backlight->fFB = fb;
+		backlight->fValue = kBacklightMax / 2;
+		backlight->setName("backlight");
+		backlight->setProperty("backlight-control", kOSBooleanTrue);
+		if (gBL >= 2) {
+			static const uint32_t nits[] = { 2, 5, 10, 20, 40, 70, 100, 140, 180, 230, 280, 340, 420 };
+			const unsigned n = sizeof(nits) / sizeof(nits[0]);
+			int32_t table[sizeof(nits) / sizeof(nits[0])];
+			OSDictionary * calib = OSDictionary::withCapacity(9);
+
+			for (unsigned i = 0; i < n; i++) {
+				table[i] = (int32_t) (nits[i] << 16);
+			}
+			OSData * marketing = OSData::withBytes(table, sizeof(table));
+			if (marketing != NULL) {
+				backlight->setProperty("backlight-marketing-table", marketing);
+				marketing->release();
+			}
+			if (calib != NULL) {
+				int32_t lmax = table[n - 1], lmin = table[0], lmid = table[(n - 1) / 2];
+				int32_t imax = 20 << 16, imid = (int32_t) ((int64_t) imax * lmid / lmax);
+				const struct { const char * key; int32_t value; } v[] = {
+					{ "current-for-max-backlight", imax }, { "current-for-mid-backlight", imid },
+					{ "hardware-max-current-limit", imax }, { "lMaxProduct", lmax }, { "lMidProduct", lmid },
+					{ "lMinProduct", lmin }, { "lMaxPanel", lmax }, { "lMidPanel", lmid }, { "lMinPanel", lmin },
+				};
+				for (unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++) {
+					OSNumber * num = OSNumber::withNumber((uint64_t) (uint32_t) v[i].value, 32);
+					if (num != NULL) {
+						calib->setObject(v[i].key, num);
+						num->release();
+					}
+				}
+				backlight->setProperty("backlight-calibration-parameters", calib);
+				calib->release();
+			}
+		}
+		backlight->publishParameters();
+		if (gBL >= 2) {
+			backlight->setProperty("brightness-nits", (uint64_t)(180u << 16), 32);
+		}
+		if (gBL) {
+			fb->brightnessRequest(180u << 16);
+		}
+		backlight->registerService();
+		IOLog("MiniIOMobileFramebuffer: fb_bl: AppleARMBacklight published%s\n", gBL ? "" : " (fb_bl=0)");
+	}
+	OSSafeReleaseNULL(backlight);
+}
 
 static void
 setNumber(OSDictionary * dict, const char * key, uint64_t value)
@@ -865,6 +1183,11 @@ IOMobileFramebuffer::start(IOService * provider)
 		thread_deallocate(thread);
 	}
 	fDecon = deconRegisters();
+	if (gBL != 0) {
+		fDsim = ml_io_map((vm_offset_t) DSIM0_PHYS, 0x1000);
+		fDsimLock = IOLockAlloc();
+		fBLDBVSent = ~0u;
+	}
 	if (fDecon != 0) {
 		fDeconTrig = gDeconTrig != 0;
 		if ((gDeconProbe || gScaler) && kernel_thread_start(deconProbeMain, this, &thread) == KERN_SUCCESS) {
@@ -985,6 +1308,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	publishModes();
 	setName("disp0");
 	registerService();
+	publishBacklight(this);
 	return true;
 }
 

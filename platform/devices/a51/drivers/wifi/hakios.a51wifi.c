@@ -1,3 +1,5 @@
+
+
 /*
  * The Galaxy A51's Wi-Fi: Samsung's WLBT core inside the Exynos 9611 (the "S620" Maxwell, dt scsc_wifibt@119c0000),
  * woken step by step like the GPU (hakios.a51gpu.c). Nothing here is touched unless boot-arg a51wifi=N asks; steps
@@ -653,6 +655,7 @@ static uint32_t scan_cached;
 static LCK_MTX_DECLARE(scan_lock, &a51wifi_lck_grp);
 static unsigned scan_completed, scan_failures, scan_timeouts, scan_last_cached;
 static int scan_last_error;
+static char svc_events[700];
 
 static int
 wifi_scan_diagnostic SYSCTL_HANDLER_ARGS
@@ -661,13 +664,14 @@ wifi_scan_diagnostic SYSCTL_HANDLER_ARGS
 	char line[160];
 
 	lck_mtx_lock(&scan_lock);
-	snprintf(line, sizeof(line), "a51wifi: scan completed=%u failed=%u timed_out=%u last_error=%d cached=%u\n",
-	    scan_completed, scan_failures, scan_timeouts, scan_last_error, scan_last_cached);
+	snprintf(line, sizeof(line), "a51wifi: scan completed=%u failed=%u timed_out=%u last_error=%d cached=%u restarts=%u events=\"%s\"\n",
+	    scan_completed, scan_failures, scan_timeouts, scan_last_error, scan_last_cached, wifi_restarts,
+	    svc_events[0] ? svc_events : "none");
 	lck_mtx_unlock(&scan_lock);
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
-SYSCTL_PROC(_kern, OID_AUTO, hakios_a51wifi_scan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_PROC(_kern, OID_AUTO, hakios_a51wifi_scan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     0, 0, wifi_scan_diagnostic, "A", "A51 Wi-Fi scan diagnostics");
 
 static uint64_t
@@ -2272,6 +2276,24 @@ wifi_trace_fault(void)
 	    *(volatile uint8_t *)(sb+67), *(volatile uint8_t *)(sb+68), *(volatile uint8_t *)(sb+69));
 }
 
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
+#include <vfs/vfs_support.h>
+
+static void
+wifi_log_file(const char *line)
+{
+	vnode_t vp = NULLVP;
+	vfs_context_t ctx = vfs_context_kernel();
+	if (vnode_open("/private/var/mobile/Library/Logs/a51wifi-fault.log",
+	    O_CREAT | O_WRONLY | O_APPEND, 0644, 0, &vp, ctx) == 0 && vp != NULLVP) {
+		size_t len = strlen(line);
+		vn_rdwr(UIO_WRITE, vp, __DECONST(caddr_t, line), (int)len, 0,
+		    UIO_SYSSPACE, IO_APPEND | IO_SYNC, vfs_context_ucred(ctx), NULL, current_proc());
+		vnode_close(vp, FWRITE, ctx);
+	}
+}
+
 static void
 wifi_fault(vm_offset_t mbox, const char *reason)
 {
@@ -2287,8 +2309,16 @@ wifi_fault(vm_offset_t mbox, const char *reason)
 	svc.phase = HAKIOS_STA_IDLE;
 	svc.last_error = EIO;
 	a51wpa_forget();
-	svc_event("radio recovery: %s; attempt %u/3, tx %llu rx %llu mailbox %x", reason,
+	svc_event("radio recovery: %s; attempt %u/10, tx %llu rx %llu mailbox %x", reason,
 	    wifi_restarts + 1, svc.sent, svc.received, rd(mbox + MBOX_INTSR0));
+	hakios_tl("tl: wifi at %llus fault: %s (attempt %u/10, tx %llu rx %llu mbox %x)\n",
+	    now_ms() / 1000, reason, wifi_restarts + 1, svc.sent, svc.received, rd(mbox + MBOX_INTSR0));
+	{
+		char fline[256];
+		snprintf(fline, sizeof(fline), "fault at %llus: %s (attempt %u/10, tx %llu rx %llu mbox %x)\n",
+		    now_ms() / 1000, reason, wifi_restarts + 1, svc.sent, svc.received, rd(mbox + MBOX_INTSR0));
+		wifi_log_file(fline);
+	}
 	wifi_trace_fault();
 	wifi_dump[0] = 0;
 	if (runtime_panic_offset && runtime_panic_offset <= WLBT_MEMORY - 1024) {
@@ -2382,6 +2412,12 @@ svc_run(vm_offset_t mbox)
 		link_progress();
 		if (svc.phase == HAKIOS_STA_JOINED && link.disconnected) {
 			svc_event("the network was lost (reason %u)", link.disconnect_reason);
+			{
+				char fline[160];
+				snprintf(fline, sizeof(fline), "disconnect at %llus: reason=%u tx=%llu rx=%llu\n",
+				    now_ms() / 1000, link.disconnect_reason, svc.sent, svc.received);
+				wifi_log_file(fline);
+			}
 			svc.phase = HAKIOS_STA_IDLE;
 			svc.last_error = ECONNRESET;
 			link.connected = false;
@@ -2983,7 +3019,11 @@ wifi_thread(__unused void *parameter, __unused wait_result_t result)
 		for (;;) {
 			wifi_step2(fw, size);
 			if (!wifi_recovering) { break; }
-			if (wifi_restarts >= 3) { svc_event("radio recovery exhausted (3 restarts); reboot required"); break; }
+			if (wifi_restarts >= 10) {
+				svc_event("radio recovery exhausted (10 restarts); reboot required");
+				hakios_tl("tl: wifi at %llus recovery exhausted (10 restarts)\n", now_ms() / 1000);
+				break;
+			}
 			if (!wifi_reset()) { break; }
 			wifi_restarts++;
 			IOSleep(wifi_restarts * 5000);
